@@ -14,6 +14,9 @@ interface ScanDao {
     @Query("SELECT * FROM scan_projects ORDER BY updatedAt DESC")
     fun observeAllProjects(): Flow<List<ScanProjectEntity>>
 
+    @Query("SELECT * FROM scan_projects WHERE ownerId = :ownerId ORDER BY updatedAt DESC")
+    fun observeProjectsForOwner(ownerId: String): Flow<List<ScanProjectEntity>>
+
     @Query("SELECT * FROM scan_projects WHERE id = :projectId")
     fun observeProject(projectId: String): Flow<ScanProjectEntity?>
 

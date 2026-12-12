@@ -74,6 +74,9 @@
     <string name="cloud_status_synced">Sincronizado con Firebase</string>
     <string name="cloud_status_syncing">Sincronizando nube…</string>
     <string name="cloud_status_error">Error de sincronización</string>
+    <string name="cloud_status_error_retry">Sin conexión con la nube · toca para reintentar</string>
+    <string name="cloud_status_local">Modo local: los proyectos se guardan solo en este dispositivo</string>
+    <string name="action_sign_in">Iniciar sesión con Google</string>
 
     <!-- Optimizador de Rendimiento y FPS -->
     <string name="optimizer_title">Optimizador de Rendimiento</string>
@@ -101,6 +104,9 @@
     <string name="photo_picker_gallery_desc">Selección rápida múltiple desde tu cámara, álbumes y Google Fotos.</string>
     <string name="photo_picker_files_title">Explorador de archivos</string>
     <string name="photo_picker_files_desc">Abre carpetas, Descargas, Drive o archivos HEIC, AVIF, BMP, GIF y DNG/RAW.</string>
+    <string name="photo_picker_camera_title">Hacer fotos con la cámara</string>
+    <string name="photo_picker_camera_desc">Recorre el lugar y fotografía cada pared; al terminar pulsa «Reconstruir».</string>
+    <string name="photo_picker_capture_tip">Consejo: haz las fotos en orden, habitación por habitación, con 3–8 fotos por estancia (paredes, puertas y ventanas). Las fotos parecidas se agrupan en la misma habitación.</string>
     <string name="photo_picker_formats_badge">Formatos: JPG · JPEG · PNG · WEBP · HEIC · AVIF · BMP · GIF · DNG</string>
 
     <!-- Edición y Creación de Zonas -->

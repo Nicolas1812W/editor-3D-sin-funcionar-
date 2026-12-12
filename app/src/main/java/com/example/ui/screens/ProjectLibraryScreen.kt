@@ -26,6 +26,8 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.automirrored.rounded.Login
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Edit
@@ -90,7 +92,9 @@ fun ProjectLibraryScreen(
     onRenameProject: (String, String) -> Unit,
     onDeleteProject: (String) -> Unit,
     onImportBackupClick: () -> Unit,
-    onSignOutClick: () -> Unit,
+    isLocalSession: Boolean,
+    onRetryCloudSync: () -> Unit,
+    onAccountAction: (() -> Unit)?,
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<ScanProjectEntity?>(null) }
@@ -145,17 +149,26 @@ fun ProjectLibraryScreen(
                             )
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable(
+                                        enabled = cloudSyncState == CloudSyncState.ERROR,
+                                        onClick = onRetryCloudSync
+                                    )
+                                    .testTag("cloud_status_row")
                             ) {
                                 val syncIcon = when (cloudSyncState) {
                                     CloudSyncState.SYNCED -> Icons.Rounded.CloudDone
                                     CloudSyncState.SYNCING -> Icons.Rounded.CloudSync
                                     CloudSyncState.ERROR -> Icons.Rounded.CloudOff
+                                    CloudSyncState.LOCAL_ONLY -> Icons.Rounded.PhoneAndroid
                                 }
                                 val syncTint = when (cloudSyncState) {
                                     CloudSyncState.SYNCED -> MaterialTheme.colorScheme.primary
                                     CloudSyncState.SYNCING -> MaterialTheme.colorScheme.secondary
                                     CloudSyncState.ERROR -> MaterialTheme.colorScheme.error
+                                    CloudSyncState.LOCAL_ONLY -> MaterialTheme.colorScheme.onSurfaceVariant
                                 }
                                 Icon(
                                     imageVector = syncIcon,
@@ -163,14 +176,23 @@ fun ProjectLibraryScreen(
                                         CloudSyncState.SYNCED -> stringResource(R.string.cloud_status_synced)
                                         CloudSyncState.SYNCING -> stringResource(R.string.cloud_status_syncing)
                                         CloudSyncState.ERROR -> stringResource(R.string.cloud_status_error)
+                                        CloudSyncState.LOCAL_ONLY -> stringResource(R.string.cloud_status_local)
                                     },
                                     tint = syncTint,
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Text(
-                                    text = userLabel.ifBlank { stringResource(R.string.library_subtitle) },
+                                    text = when {
+                                        cloudSyncState == CloudSyncState.ERROR ->
+                                            stringResource(R.string.cloud_status_error_retry)
+                                        else -> userLabel.ifBlank { stringResource(R.string.library_subtitle) }
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (cloudSyncState == CloudSyncState.ERROR) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
@@ -189,15 +211,23 @@ fun ProjectLibraryScreen(
                                 tint = MaterialTheme.colorScheme.primary
                             )
                         }
-                        IconButton(
-                            onClick = onSignOutClick,
-                            modifier = Modifier.testTag("sign_out_button")
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.Logout,
-                                contentDescription = stringResource(R.string.action_sign_out),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        if (onAccountAction != null) {
+                            IconButton(
+                                onClick = onAccountAction,
+                                modifier = Modifier.testTag(if (isLocalSession) "sign_in_button" else "sign_out_button")
+                            ) {
+                                Icon(
+                                    imageVector = if (isLocalSession) {
+                                        Icons.AutoMirrored.Rounded.Login
+                                    } else {
+                                        Icons.AutoMirrored.Rounded.Logout
+                                    },
+                                    contentDescription = stringResource(
+                                        if (isLocalSession) R.string.action_sign_in else R.string.action_sign_out
+                                    ),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }

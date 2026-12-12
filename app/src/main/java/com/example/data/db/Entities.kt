@@ -1,5 +1,6 @@
 package com.example.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
@@ -21,7 +22,13 @@ data class ScanProjectEntity(
     val renderMode: String = "TEXTURED", // TEXTURED, SOLID, WIREFRAME, ZONE_MAP
     val showGrid: Boolean = true,
     val cameraStateJson: String = "",
+    /** Account that owns the project: Firebase uid, or [LOCAL_OWNER_ID] for device-only mode. */
+    @ColumnInfo(defaultValue = "") val ownerId: String = "",
 )
+
+/** Owner id used for projects created without a Google account (device-only mode). */
+const val LOCAL_OWNER_ID = "local"
+
 
 @Entity(
     tableName = "spatial_zones",

@@ -928,7 +928,8 @@ fun BatchProgressOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.78f)),
+            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.78f))
+            .testTag("batch_progress_overlay"),
         contentAlignment = Alignment.Center
     ) {
         Surface(

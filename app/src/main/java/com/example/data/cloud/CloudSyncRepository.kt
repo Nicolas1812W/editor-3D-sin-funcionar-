@@ -291,6 +291,41 @@ class CloudSyncRepository(
         }
     }
 
+    /** Deletes cloud zones of the project that no longer exist on this device. */
+    suspend fun pruneZones(userId: String, projectId: String, keepIds: Set<String>): Result<Unit> =
+        pruneCollection(userId, projectId, "zones", keepIds)
+
+    /** Deletes cloud notes of the project that no longer exist on this device. */
+    suspend fun pruneNotes(userId: String, projectId: String, keepIds: Set<String>): Result<Unit> =
+        pruneCollection(userId, projectId, "notes", keepIds)
+
+    private suspend fun pruneCollection(
+        userId: String,
+        projectId: String,
+        collection: String,
+        keepIds: Set<String>,
+    ): Result<Unit> {
+        val basePath = "users/$userId/projects/$projectId/$collection"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId) { "No se permite modificar datos de otro usuario." }
+            val snap = db.collection("users").document(uid)
+                .collection("projects").document(projectId)
+                .collection(collection)
+                .get()
+                .await()
+            for (doc in snap.documents) {
+                if (doc.id !in keepIds) doc.reference.delete().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, basePath)
+            Result.failure(e)
+        }
+    }
+
     fun observeProjectNotes(userId: String, projectId: String): Flow<List<CloudSpatialNote>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "La sesión activa cambió; lectura cancelada." }
