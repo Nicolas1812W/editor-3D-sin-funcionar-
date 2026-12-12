@@ -1,0 +1,6 @@
+{
+  "name": "Editor 3D de Planos",
+  "description": "Escaneo espacial 3D y simulación de entornos arquitectónicos desde fotografías reales con motor WebGL2, decimación QEM en tiempo real y análisis arquitectónico con IA.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

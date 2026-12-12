@@ -1,0 +1,211 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core helper primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // Schema validation for /users/{userId}/projects/{projectId}
+    function isValidProject(data, userId) {
+      return data.userId is string && data.userId == userId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.photoCount is int && data.photoCount >= 0 && data.photoCount <= 100000 &&
+        data.zoneCount is int && data.zoneCount >= 0 && data.zoneCount <= 10000 &&
+        data.vertexCount is int && data.vertexCount >= 0 && data.vertexCount <= 50000000 &&
+        data.triangleCount is int && data.triangleCount >= 0 && data.triangleCount <= 50000000 &&
+        data.originalTriangleCount is int && data.originalTriangleCount >= 0 && data.originalTriangleCount <= 50000000 &&
+        data.decimationPercent is int && data.decimationPercent >= 15 && data.decimationPercent <= 100 &&
+        data.renderMode is string && data.renderMode in ['TEXTURED', 'SOLID', 'WIREFRAME', 'ZONE_MAP'] &&
+        data.showGrid is bool &&
+        data.cameraStateJson is string && data.cameraStateJson.size() <= 2000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // Schema validation for /users/{userId}/projects/{projectId}/zones/{zoneId}
+    function isValidZone(data, userId, projectId) {
+      return data.userId is string && data.userId == userId &&
+        data.projectId is string && data.projectId == projectId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.zoneType is string && data.zoneType in [
+          'HABITACION', 'PASILLO', 'BIFURCACION', 'PISO', 'EXTERIOR',
+          'SALA', 'COCINA', 'BANO', 'OFICINA', 'ESCALERA', 'GARAJE', 'PATIO', 'OBJETO'
+        ] &&
+        data.floorLevel is int && data.floorLevel >= -10 && data.floorLevel <= 200 &&
+        data.colorHex is string && data.colorHex.size() >= 4 && data.colorHex.size() <= 9 &&
+        data.originX is number &&
+        data.originY is number &&
+        data.originZ is number &&
+        data.width is number && data.width > 0 && data.width <= 200 &&
+        data.height is number && data.height > 0 && data.height <= 100 &&
+        data.length is number && data.length > 0 && data.length <= 200 &&
+        data.headingDeg is number &&
+        data.connectionType is string && data.connectionType in ['CONTINUOUS', 'DETACHED'] &&
+        data.visible is bool &&
+        data.isolated is bool &&
+        data.floorMaterial is string && data.floorMaterial.size() <= 120 &&
+        data.wallMaterial is string && data.wallMaterial.size() <= 120 &&
+        data.ceilingMaterial is string && data.ceilingMaterial.size() <= 120 &&
+        data.orderIndex is int && data.orderIndex >= 0 && data.orderIndex <= 10000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // Schema validation for /users/{userId}/projects/{projectId}/notes/{noteId}
+    function isValidNote(data, userId, projectId) {
+      return data.userId is string && data.userId == userId &&
+        data.projectId is string && data.projectId == projectId &&
+        data.zoneId is string && data.zoneId.size() <= 128 &&
+        data.title is string && data.title.size() >= 1 && data.title.size() <= 80 &&
+        data.description is string && data.description.size() <= 300 &&
+        data.category is string && data.category in ['LUGAR', 'ACCESO', 'MEDIDA', 'OBJETO', 'AVISO'] &&
+        data.colorHex is string && data.colorHex.size() >= 4 && data.colorHex.size() <= 9 &&
+        data.posX is number &&
+        data.posY is number &&
+        data.posZ is number &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    match /users/{userId}/projects/{projectId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(projectId);
+
+      allow create: if isOwner(userId) &&
+        isValidId(projectId) &&
+        incoming().keys().hasAll([
+          'userId', 'name', 'photoCount', 'zoneCount', 'vertexCount', 'triangleCount',
+          'originalTriangleCount', 'decimationPercent', 'renderMode', 'showGrid',
+          'cameraStateJson', 'createdAt', 'updatedAt'
+        ]) &&
+        incoming().keys().hasOnly([
+          'userId', 'name', 'photoCount', 'zoneCount', 'vertexCount', 'triangleCount',
+          'originalTriangleCount', 'decimationPercent', 'renderMode', 'showGrid',
+          'cameraStateJson', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidProject(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(projectId) &&
+        isValidProject(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        (
+          // Action: Rename or sync viewport/scan metrics
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'name', 'photoCount', 'zoneCount', 'vertexCount', 'triangleCount',
+            'originalTriangleCount', 'decimationPercent', 'renderMode', 'showGrid',
+            'cameraStateJson', 'updatedAt'
+          ])
+        );
+
+      allow delete: if isOwner(userId) && isValidId(projectId);
+
+      match /zones/{zoneId} {
+        allow list: if isOwner(userId) && isValidId(projectId);
+        allow get: if isOwner(userId) && isValidId(projectId) && isValidId(zoneId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(projectId) &&
+          isValidId(zoneId) &&
+          incoming().keys().hasAll([
+            'userId', 'projectId', 'name', 'zoneType', 'floorLevel', 'colorHex',
+            'originX', 'originY', 'originZ', 'width', 'height', 'length', 'headingDeg',
+            'connectionType', 'visible', 'isolated', 'floorMaterial', 'wallMaterial',
+            'ceilingMaterial', 'orderIndex', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'projectId', 'name', 'zoneType', 'floorLevel', 'colorHex',
+            'originX', 'originY', 'originZ', 'width', 'height', 'length', 'headingDeg',
+            'connectionType', 'visible', 'isolated', 'floorMaterial', 'wallMaterial',
+            'ceilingMaterial', 'orderIndex', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidZone(incoming(), userId, projectId) &&
+          exists(/databases/$(database)/documents/users/$(userId)/projects/$(projectId));
+
+        allow update: if isOwner(userId) &&
+          isValidId(projectId) &&
+          isValidId(zoneId) &&
+          isValidZone(incoming(), userId, projectId) &&
+          incoming().userId == existing().userId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            // Action: Update zone topology, dimensions, or visibility
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'zoneType', 'floorLevel', 'colorHex',
+              'originX', 'originY', 'originZ', 'width', 'height', 'length', 'headingDeg',
+              'connectionType', 'visible', 'isolated', 'floorMaterial', 'wallMaterial',
+              'ceilingMaterial', 'orderIndex', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(projectId) && isValidId(zoneId);
+      }
+
+      match /notes/{noteId} {
+        allow list: if isOwner(userId) && isValidId(projectId);
+        allow get: if isOwner(userId) && isValidId(projectId) && isValidId(noteId);
+
+        allow create: if isOwner(userId) &&
+          isValidId(projectId) &&
+          isValidId(noteId) &&
+          incoming().keys().hasAll([
+            'userId', 'projectId', 'zoneId', 'title', 'description',
+            'category', 'colorHex', 'posX', 'posY', 'posZ', 'createdAt', 'updatedAt'
+          ]) &&
+          incoming().keys().hasOnly([
+            'userId', 'projectId', 'zoneId', 'title', 'description',
+            'category', 'colorHex', 'posX', 'posY', 'posZ', 'createdAt', 'updatedAt'
+          ]) &&
+          isValidNote(incoming(), userId, projectId) &&
+          exists(/databases/$(database)/documents/users/$(userId)/projects/$(projectId));
+
+        allow update: if isOwner(userId) &&
+          isValidId(projectId) &&
+          isValidId(noteId) &&
+          isValidNote(incoming(), userId, projectId) &&
+          incoming().userId == existing().userId &&
+          incoming().projectId == existing().projectId &&
+          incoming().createdAt == existing().createdAt &&
+          (
+            // Action: Edit floating 3D note content, category, or anchor coordinates
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'zoneId', 'title', 'description', 'category', 'colorHex',
+              'posX', 'posY', 'posZ', 'updatedAt'
+            ])
+          );
+
+        allow delete: if isOwner(userId) && isValidId(projectId) && isValidId(noteId);
+      }
+    }
+  }
+}

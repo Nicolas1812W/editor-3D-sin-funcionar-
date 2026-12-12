@@ -1,0 +1,154 @@
+<resources>
+    <string name="app_name">Editor 3D de Planos</string>
+
+    <!-- Biblioteca de Proyectos -->
+    <string name="library_title">Biblioteca de Proyectos</string>
+    <string name="library_subtitle">Escaneo espacial 3D y simulación arquitectónica</string>
+    <string name="library_empty_title">Sin proyectos de escaneo</string>
+    <string name="library_empty_subtitle">Crea un proyecto y sube lotes de más de 100 fotografías reales para reconstruir planos, pasillos y habitaciones en 3D.</string>
+    <string name="action_new_project">Nuevo proyecto</string>
+    <string name="action_import_backup">Importar respaldo (.json)</string>
+    <string name="dialog_new_project_title">Nuevo proyecto 3D</string>
+    <string name="dialog_project_name_hint">Ej. Edificio Norte - Planta 2</string>
+    <string name="action_create">Crear</string>
+    <string name="action_cancel">Cancelar</string>
+    <string name="action_delete">Eliminar</string>
+    <string name="action_save">Guardar</string>
+    <string name="action_rename">Renombrar</string>
+    <string name="action_close">Cerrar</string>
+
+    <!-- Editor 3D -->
+    <string name="editor_back_cd">Volver a biblioteca de proyectos</string>
+    <string name="editor_zones_drawer_cd">Abrir panel de zonas y outliner</string>
+    <string name="editor_tools_drawer_cd">Abrir herramientas e ingesta</string>
+    <string name="editor_photos_tab">Fotos</string>
+    <string name="editor_simulator_walk">Caminar</string>
+    <string name="editor_simulator_orbit">Orbital</string>
+    <string name="editor_save_success">Proyecto guardado localmente</string>
+    <string name="editor_empty_viewport_title">Listo para reconstruir</string>
+    <string name="editor_empty_viewport_desc">Sube fotografías de habitaciones, pasillos o fachadas desde el botón inferior o el panel de herramientas.</string>
+    <string name="editor_upload_photos_cta">Subir lote de fotos (+100)</string>
+
+    <!-- Modos de Renderizado -->
+    <string name="mode_textured">Texturizado</string>
+    <string name="mode_solid">Sólido / Arcilla</string>
+    <string name="mode_wireframe">Wireframe</string>
+    <string name="mode_zone_map">Mapa de Zonas</string>
+
+    <!-- Outliner de Zonas -->
+    <string name="outliner_title">Zonas y Topología</string>
+    <string name="outliner_empty">Aún no se detectaron zonas arquitectónicas.</string>
+    <string name="outliner_show_all">Mostrar todas</string>
+    <string name="outliner_isolate_cd">Aislar zona</string>
+    <string name="outliner_visibility_cd">Alternar visibilidad de zona</string>
+    <string name="outliner_focus_cd">Enfocar cámara en zona</string>
+
+    <!-- Panel de Herramientas e Ingesta -->
+    <string name="tools_title">Herramientas e Ingesta</string>
+    <string name="tools_decimation_title">Reducción de polígonos (QEM)</string>
+    <string name="tools_decimation_hint">Fusiona vértices coplanares preservando esquinas, muros y puertas.</string>
+    <string name="tools_metrics_title">Métricas de optimización</string>
+    <string name="tools_grid_toggle">Cuadrícula de suelo</string>
+    <string name="tools_export_json">Exportar respaldo (.json)</string>
+    <string name="tools_export_glb">Exportar modelo 3D (.glb)</string>
+    <string name="tools_import_json">Importar proyecto (.json)</string>
+
+    <!-- Fotos del Proyecto -->
+    <string name="photos_tab_title">Fotos del Proyecto</string>
+    <string name="photos_empty_title">Este proyecto aún no tiene fotografías</string>
+    <string name="photos_empty_desc">Selecciona múltiples fotografías para analizar continuidad espacial, pasillos y materiales.</string>
+    <string name="photos_add_batch">Ampliar con más fotos</string>
+    <string name="photos_inspect_3d">Ver en malla 3D</string>
+    <string name="photos_delete_regen">Eliminar y regenerar zona</string>
+    <string name="photos_filter_all">Todas</string>
+
+    <!-- Errores y Estados -->
+    <string name="batch_cancel">Cancelar carga</string>
+    <string name="error_no_valid_images">No se encontraron imágenes válidas o compatibles en la selección.</string>
+    <string name="error_export_failed">No se pudo completar la exportación del archivo.</string>
+    <string name="error_import_failed">El archivo de respaldo no es válido o está dañado.</string>
+
+    <!-- Cuenta y Sincronización Firebase -->
+    <string name="action_sign_out">Cerrar sesión</string>
+    <string name="auth_sign_in_google">Iniciar sesión con Google</string>
+    <string name="cloud_status_synced">Sincronizado con Firebase</string>
+    <string name="cloud_status_syncing">Sincronizando nube…</string>
+    <string name="cloud_status_error">Error de sincronización</string>
+
+    <!-- Optimizador de Rendimiento y FPS -->
+    <string name="optimizer_title">Optimizador de Rendimiento</string>
+    <string name="optimizer_fps_target">Fluidez objetivo (FPS)</string>
+    <string name="optimizer_fps_30">30 FPS</string>
+    <string name="optimizer_fps_60">60 FPS</string>
+    <string name="optimizer_fps_adaptive">Adaptativo</string>
+    <string name="optimizer_fps_adaptive_short">Adapt.</string>
+    <string name="optimizer_profiles_label">Perfiles rápidos</string>
+    <string name="optimizer_profile_saver">Ahorro</string>
+    <string name="optimizer_profile_balanced">Equilibrado</string>
+    <string name="optimizer_profile_performance">Fluido 60</string>
+    <string name="optimizer_auto_title">Auto-Optimizador en vivo</string>
+    <string name="optimizer_auto_hint">Ajusta resolución y LOD automáticamente si bajan los FPS.</string>
+    <string name="optimizer_idle_title">Ahorro en reposo</string>
+    <string name="optimizer_idle_hint">Reduce los cuadros cuando la cámara está quieta.</string>
+    <string name="optimizer_resolution_title">Escala de resolución interna</string>
+    <string name="optimizer_now_cta">Optimizar escena ahora</string>
+    <string name="optimizer_hud_cd">Abrir controles rápidos de FPS y optimizador</string>
+
+    <!-- Selector Dual de Fotos e Imágenes -->
+    <string name="photo_picker_title">Subir fotos e imágenes</string>
+    <string name="photo_picker_subtitle">Elige cómo seleccionar tus fotografías o planos para el escaneo 3D. Compatible con todos los formatos modernos.</string>
+    <string name="photo_picker_gallery_title">Galería de fotos</string>
+    <string name="photo_picker_gallery_desc">Selección rápida múltiple desde tu cámara, álbumes y Google Fotos.</string>
+    <string name="photo_picker_files_title">Explorador de archivos</string>
+    <string name="photo_picker_files_desc">Abre carpetas, Descargas, Drive o archivos HEIC, AVIF, BMP, GIF y DNG/RAW.</string>
+    <string name="photo_picker_formats_badge">Formatos: JPG · JPEG · PNG · WEBP · HEIC · AVIF · BMP · GIF · DNG</string>
+
+    <!-- Edición y Creación de Zonas -->
+    <string name="zone_new_cta">Nueva zona</string>
+    <string name="zone_edit_cd">Editar zona</string>
+    <string name="zone_editor_new_title">Crear nueva zona 3D</string>
+    <string name="zone_editor_edit_title">Editar zona del escaneo</string>
+    <string name="zone_name_label">Nombre de la zona o espacio</string>
+    <string name="zone_type_label">Tipo de espacio o elemento escaneado</string>
+    <string name="zone_dims_label">Dimensiones y orientación</string>
+    <string name="zone_color_label">Color identificador</string>
+    <string name="zone_materials_label">Materiales de superficie</string>
+    <string name="zone_delete_cta">Eliminar zona</string>
+    <string name="zone_delete_confirm">Se eliminará esta zona junto con sus notas vinculadas. ¿Continuar?</string>
+
+    <!-- Notas y Etiquetas Flotantes 3D -->
+    <string name="labels_toggle_label">Etiquetas 3D</string>
+    <string name="labels_toggle_cd">Mostrar u ocultar etiquetas y notas flotantes 3D</string>
+    <string name="note_new_cta">+ Nota 3D</string>
+    <string name="note_editor_new_title">Nueva nota flotante 3D</string>
+    <string name="note_editor_edit_title">Editar nota flotante 3D</string>
+    <string name="note_title_label">Etiqueta o lugar</string>
+    <string name="note_title_hint">Ej. Cocina principal, Puerta terraza, Columna</string>
+    <string name="note_desc_label">Descripción o detalle (opcional)</string>
+    <string name="note_desc_hint">Anota medidas, accesos o qué parte del escaneo representa</string>
+    <string name="note_category_label">Categoría de nota</string>
+    <string name="note_zone_link_label">Ubicación en el modelo 3D</string>
+    <string name="note_free_position">Punto actual de cámara</string>
+    <string name="note_height_label">Altura de etiqueta</string>
+    <string name="note_delete_cta">Eliminar nota</string>
+    <string name="note_edit_linked_zone">Editar zona</string>
+
+    <!-- Modos de Vista y Capas 3D Difuminadas -->
+    <string name="view_mode_3d_short">3D</string>
+    <string name="view_mode_2d_short">Plano 2D</string>
+    <string name="view_mode_fps_short">Caminar</string>
+    <string name="layers_chip_label">Capas 3D</string>
+    <string name="layers_panel_title">Capas y Transparencia 3D</string>
+    <string name="layers_panel_subtitle">Difumina techo, muros u objetos para inspeccionar el interior sin perder la estructura.</string>
+    <string name="layer_ceiling">Techo</string>
+    <string name="layer_walls">Muros</string>
+    <string name="layer_floor">Suelo</string>
+    <string name="layer_objects">Objetos 3D</string>
+    <string name="layer_state_solid">Sólido</string>
+    <string name="layer_state_ghost">Difuminado</string>
+    <string name="layer_state_hidden">Oculto</string>
+    <string name="layer_preset_maqueta">Maqueta</string>
+    <string name="layer_preset_xray">Muros dif.</string>
+    <string name="layer_preset_solid">Todo sólido</string>
+    <string name="layers_relief_title">Relieve 3D desde fotos</string>
+</resources>

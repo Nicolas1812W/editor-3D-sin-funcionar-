@@ -1,0 +1,256 @@
+{
+  "entities": {
+    "CloudScanProject": {
+      "title": "CloudScanProject",
+      "description": "Metadata and 3D viewport configuration for an architectural 3D scan project synced to Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID matching request.auth.uid"
+        },
+        "name": {
+          "type": "string",
+          "description": "User-editable project title (1-120 chars)"
+        },
+        "photoCount": {
+          "type": "integer",
+          "description": "Number of photos linked to the project"
+        },
+        "zoneCount": {
+          "type": "integer",
+          "description": "Number of architectural zones in the spatial graph"
+        },
+        "vertexCount": {
+          "type": "integer",
+          "description": "Active vertex count after QEM decimation"
+        },
+        "triangleCount": {
+          "type": "integer",
+          "description": "Active triangle count after QEM decimation"
+        },
+        "originalTriangleCount": {
+          "type": "integer",
+          "description": "Pre-decimation reference triangle count"
+        },
+        "decimationPercent": {
+          "type": "integer",
+          "description": "Active QEM decimation level (15-100)"
+        },
+        "renderMode": {
+          "type": "string",
+          "enum": ["TEXTURED", "SOLID", "WIREFRAME", "ZONE_MAP"],
+          "description": "Active 3D shading mode"
+        },
+        "showGrid": {
+          "type": "boolean",
+          "description": "Whether the ground reference grid is enabled"
+        },
+        "cameraStateJson": {
+          "type": "string",
+          "description": "Serialized camera orbit/FPS state"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp(); immutable after creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()"
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "photoCount",
+        "zoneCount",
+        "vertexCount",
+        "triangleCount",
+        "originalTriangleCount",
+        "decimationPercent",
+        "renderMode",
+        "showGrid",
+        "cameraStateJson",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudSpatialZone": {
+      "title": "CloudSpatialZone",
+      "description": "Architectural spatial zone node (room, corridor, bifurcation, floor, exterior) belonging to a user's project.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID matching request.auth.uid"
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Parent scan project document ID"
+        },
+        "name": {
+          "type": "string",
+          "description": "Zone display name (1-120 chars)"
+        },
+        "zoneType": {
+          "type": "string",
+          "enum": [
+            "HABITACION",
+            "PASILLO",
+            "BIFURCACION",
+            "PISO",
+            "EXTERIOR",
+            "SALA",
+            "COCINA",
+            "BANO",
+            "OFICINA",
+            "ESCALERA",
+            "GARAJE",
+            "PATIO",
+            "OBJETO"
+          ],
+          "description": "Architectural or object category"
+        },
+        "floorLevel": {
+          "type": "integer",
+          "description": "Building floor level index"
+        },
+        "colorHex": {
+          "type": "string",
+          "description": "Hex color for Zone Color Map mode"
+        },
+        "originX": { "type": "number" },
+        "originY": { "type": "number" },
+        "originZ": { "type": "number" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "length": { "type": "number" },
+        "headingDeg": { "type": "number" },
+        "connectionType": {
+          "type": "string",
+          "enum": ["CONTINUOUS", "DETACHED"],
+          "description": "Spatial graph continuity link"
+        },
+        "visible": { "type": "boolean" },
+        "isolated": { "type": "boolean" },
+        "floorMaterial": { "type": "string" },
+        "wallMaterial": { "type": "string" },
+        "ceilingMaterial": { "type": "string" },
+        "orderIndex": { "type": "integer" },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp(); immutable after creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()"
+        }
+      },
+      "required": [
+        "userId",
+        "projectId",
+        "name",
+        "zoneType",
+        "floorLevel",
+        "colorHex",
+        "originX",
+        "originY",
+        "originZ",
+        "width",
+        "height",
+        "length",
+        "headingDeg",
+        "connectionType",
+        "visible",
+        "isolated",
+        "floorMaterial",
+        "wallMaterial",
+        "ceilingMaterial",
+        "orderIndex",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudSpatialNote": {
+      "title": "CloudSpatialNote",
+      "description": "Floating 3D spatial annotation pin anchored to a zone or world coordinate inside a user's project.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated owner UID matching request.auth.uid"
+        },
+        "projectId": {
+          "type": "string",
+          "description": "Parent scan project document ID"
+        },
+        "zoneId": {
+          "type": "string",
+          "description": "Optional associated zone ID (empty string if free-floating)"
+        },
+        "title": {
+          "type": "string",
+          "description": "Short floating label title (1-80 chars)"
+        },
+        "description": {
+          "type": "string",
+          "description": "Optional detailed note body (0-300 chars)"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["LUGAR", "ACCESO", "MEDIDA", "OBJETO", "AVISO"],
+          "description": "Floating pin category"
+        },
+        "colorHex": {
+          "type": "string",
+          "description": "Accent hex color for the floating 3D pin"
+        },
+        "posX": { "type": "number" },
+        "posY": { "type": "number" },
+        "posZ": { "type": "number" },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp(); immutable after creation"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp written via FieldValue.serverTimestamp()"
+        }
+      },
+      "required": [
+        "userId",
+        "projectId",
+        "zoneId",
+        "title",
+        "description",
+        "category",
+        "colorHex",
+        "posX",
+        "posY",
+        "posZ",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/CloudScanProject" },
+      "description": "Per-user architectural 3D scan projects isolated by authenticated UID."
+    },
+    "/users/{userId}/projects/{projectId}/zones/{zoneId}": {
+      "schema": { "$ref": "#/entities/CloudSpatialZone" },
+      "description": "Spatial topology zones nested under each user-owned project."
+    },
+    "/users/{userId}/projects/{projectId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/CloudSpatialNote" },
+      "description": "Floating 3D spatial labels and notes nested under each user-owned project."
+    }
+  }
+}
