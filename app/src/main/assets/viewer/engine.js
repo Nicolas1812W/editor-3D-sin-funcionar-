@@ -280,6 +280,7 @@ const LOOK_VEC = [0, 0, 0];
 const UP_VEC = [0, 1, 0];
 const UP_PLAN_2D = [0, 0, -1];
 const ORBIT_FOV_Y = 0.84;
+const ORBIT_MAX_DISTANCE = 150;
 const WIRE_QUEUE = [];
 const GHOST_QUEUE = []; // Reused per-frame list of translucent panels [zr, panel, isHighlighted]
 
@@ -876,7 +877,7 @@ function fitCameraToScene() {
   state.orbit.target[0] = cx;
   state.orbit.target[1] = cy * 0.72;
   state.orbit.target[2] = cz;
-  state.orbit.distance = Math.min(150, Math.max(4.5, (radius / Math.sin(halfFov)) * 0.9));
+  state.orbit.distance = Math.min(ORBIT_MAX_DISTANCE, Math.max(4.5, (radius / Math.sin(halfFov)) * 1.0));
 
   state.plan2d.centerX = cx;
   state.plan2d.centerZ = cz;
@@ -960,7 +961,7 @@ canvas.addEventListener("pointermove", (e) => {
 
     if (lastPinchDist > 1) {
       const scale = lastPinchDist / Math.max(1, dist);
-      state.orbit.distance = Math.max(2.2, Math.min(60.0, state.orbit.distance * scale));
+      state.orbit.distance = Math.max(2.2, Math.min(ORBIT_MAX_DISTANCE, state.orbit.distance * scale));
     }
 
     const panScale = state.orbit.distance * 0.0018;
@@ -986,6 +987,19 @@ function removePointer(e) {
 }
 canvas.addEventListener("pointerup", removePointer);
 canvas.addEventListener("pointercancel", removePointer);
+
+// Mouse wheel / trackpad zoom (tablets and Chromebooks with a mouse, desktop browsers)
+canvas.addEventListener("wheel", (e) => {
+  if (state.cameraMode === "FPS") return;
+  e.preventDefault();
+  markUserActivity();
+  const factor = Math.exp(Math.max(-0.4, Math.min(0.4, e.deltaY * 0.0015)));
+  if (state.cameraMode === "PLAN_2D") {
+    state.plan2d.zoom = Math.max(2.0, Math.min(45.0, state.plan2d.zoom * factor));
+  } else {
+    state.orbit.distance = Math.max(2.2, Math.min(ORBIT_MAX_DISTANCE, state.orbit.distance * factor));
+  }
+}, { passive: false });
 
 // Virtual Joystick for First-Person Simulator Mode
 let joyPointerId = null;

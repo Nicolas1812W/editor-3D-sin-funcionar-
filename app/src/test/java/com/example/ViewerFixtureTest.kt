@@ -71,6 +71,29 @@ class ViewerFixtureTest {
             val out = File("build/viewer-fixture").apply { deleteRecursively(); mkdirs() }
             File(out, "payload.json").writeText(payload)
             context.filesDir.copyRecursively(File(out, "files"), overwrite = true)
+            shots.copyRecursively(File(out, "inputs"), overwrite = true)
+
+            // What the app's photo list shows for each photo (thumbnail, wall it became, detections),
+            // for tools that present the scene outside the app.
+            val filesRoot = context.filesDir.absolutePath.trimEnd('/') + "/"
+            val meta = org.json.JSONArray()
+            dao.getPhotosForProject(project.id).sortedBy { it.sequenceIndex }.forEach { p ->
+                meta.put(
+                    org.json.JSONObject()
+                        .put("id", p.id)
+                        .put("zoneId", p.zoneId)
+                        .put("fileName", p.fileName)
+                        .put("sequenceIndex", p.sequenceIndex)
+                        .put("assignedSide", p.assignedSide)
+                        .put("thumb", p.thumbPath.removePrefix(filesRoot))
+                        .put("segments", org.json.JSONArray(p.meshSegmentIdsJson))
+                        .put("hasDoorway", p.hasDoorway)
+                        .put("hasWindow", p.hasWindow)
+                        .put("isBlurry", p.isBlurry)
+                        .put("summary", p.aiSummary)
+                )
+            }
+            File(out, "photos.json").writeText(meta.toString(1))
         } finally {
             SpatialPhotogrammetryEngine.parallelismOverride = null
             AppDatabase.closeForTests()
