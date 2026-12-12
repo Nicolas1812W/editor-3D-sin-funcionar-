@@ -219,7 +219,8 @@ class ProjectBackupExporter(private val context: Context) {
         val photosJson = root.optJSONArray("photos") ?: JSONArray()
         for (i in 0 until photosJson.length()) {
             val p = photosJson.getJSONObject(i)
-            val mappedZoneId = zoneIdMap[p.optString("zoneId")] ?: restoredZones.firstOrNull()?.id ?: continue
+            val oldZoneId = p.optString("zoneId")
+            val mappedZoneId = zoneIdMap[oldZoneId] ?: restoredZones.firstOrNull()?.id ?: continue
             val photoId = UUID.randomUUID().toString()
             val texFile = File(texturesDir, "$photoId.jpg")
             val thumbFile = File(thumbsDir, "$photoId.jpg")
@@ -267,7 +268,7 @@ class ProjectBackupExporter(private val context: Context) {
                     vanishingX = p.optDouble("vanishingX", 0.5).toFloat(),
                     vanishingY = p.optDouble("vanishingY", 0.5).toFloat(),
                     featureVectorJson = p.optString("featureVectorJson", "[]"),
-                    meshSegmentIdsJson = p.optString("meshSegmentIdsJson", "[]"),
+                    meshSegmentIdsJson = remapSegmentIds(p.optString("meshSegmentIdsJson", "[]"), oldZoneId, mappedZoneId),
                     aiZoneLabel = p.optString("aiZoneLabel", ""),
                     aiMaterialsSummary = p.optString("aiMaterialsSummary", ""),
                     aiSummary = p.optString("aiSummary", ""),
@@ -327,6 +328,21 @@ class ProjectBackupExporter(private val context: Context) {
             photos = restoredPhotos,
             notes = restoredNotes
         )
+    }
+
+    /** Segment ids embed the zone id; imported zones get new ids, so the prefix must follow. */
+    private fun remapSegmentIds(json: String, oldZoneId: String, newZoneId: String): String {
+        return try {
+            val arr = JSONArray(json)
+            val out = JSONArray()
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i, "")
+                out.put(if (oldZoneId.isNotBlank() && id.startsWith(oldZoneId)) newZoneId + id.removePrefix(oldZoneId) else id)
+            }
+            out.toString()
+        } catch (_: Exception) {
+            "[]"
+        }
     }
 
     /**

@@ -26,12 +26,14 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.ViewInAr
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -59,6 +61,7 @@ import androidx.credentials.CustomCredential
 import androidx.credentials.GetCredentialRequest
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.example.R
+import com.example.data.FirebaseSetup
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -104,6 +107,10 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope,
 ) {
+    if (!FirebaseSetup.isConfigured(context)) {
+        onUnauthenticated()
+        return
+    }
     if (Firebase.auth.currentUser != null) {
         onAuthSuccess()
         return
@@ -112,9 +119,7 @@ fun attemptAutoSignIn(
         onUnauthenticated()
         return
     }
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (_: Exception) {
+    val clientId = FirebaseSetup.webClientId(context) ?: run {
         onUnauthenticated()
         return
     }
@@ -160,10 +165,8 @@ fun onGoogleSignInClicked(
         onAuthError("No se encontró un contexto de Activity para iniciar sesión.")
         return
     }
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (_: Exception) {
-        onAuthError("Configuración de Google Sign-In faltante: default_web_client_id.")
+    val clientId = FirebaseSetup.webClientId(context) ?: run {
+        onAuthError("Esta versión de la app no tiene configurado el inicio de sesión con Google. Puedes usarla sin cuenta.")
         return
     }
     val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
@@ -219,16 +222,22 @@ fun signOutFromGoogle(
 @Composable
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
+    onUseWithoutAccount: () -> Unit,
+    googleSignInAvailable: Boolean = true,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
 
-    var isCheckingSilent by remember { mutableStateOf(true) }
+    var isCheckingSilent by remember { mutableStateOf(googleSignInAvailable) }
     var isSigningIn by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(googleSignInAvailable) {
+        if (!googleSignInAvailable) {
+            isCheckingSilent = false
+            return@LaunchedEffect
+        }
         attemptAutoSignIn(
             context = context,
             credentialManager = credentialManager,
@@ -306,7 +315,11 @@ fun AuthScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text(
-                text = "Inicia sesión con tu cuenta de Google para sincronizar tus proyectos 3D y topología espacial de forma privada y segura en Firebase.",
+                text = if (googleSignInAvailable) {
+                    "Inicia sesión con Google para guardar una copia de tus proyectos 3D en la nube, o úsala sin cuenta: todo se guarda en este dispositivo."
+                } else {
+                    "Tus proyectos 3D se guardan en este dispositivo. El inicio de sesión con Google no está configurado en esta versión."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center
@@ -314,7 +327,7 @@ fun AuthScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            Button(
+            if (googleSignInAvailable) Button(
                 onClick = {
                     errorMessage = null
                     isSigningIn = true
@@ -364,6 +377,29 @@ fun AuthScreen(
                         style = MaterialTheme.typography.labelLarge
                     )
                 }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            OutlinedButton(
+                onClick = onUseWithoutAccount,
+                enabled = !isSigningIn,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .testTag("use_without_account_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.PhoneAndroid,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Usar sin cuenta (solo en este dispositivo)",
+                    style = MaterialTheme.typography.labelLarge
+                )
             }
 
             errorMessage?.let { err ->

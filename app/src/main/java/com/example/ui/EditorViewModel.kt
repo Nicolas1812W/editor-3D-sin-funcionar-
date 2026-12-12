@@ -13,8 +13,8 @@ import com.example.data.db.ProjectPhotoEntity
 import com.example.data.db.ScanProjectEntity
 import com.example.data.db.SpatialNoteEntity
 import com.example.data.db.SpatialZoneEntity
+import com.example.data.cloud.CloudEvent
 import com.example.engine.BatchProgress
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -80,19 +80,20 @@ data class LayerVisibilityConfig(
             objects != LayerRenderState.SOLID
 }
 
-enum class CloudSyncState { SYNCING, SYNCED, ERROR }
+enum class CloudSyncState { SYNCING, SYNCED, ERROR, LOCAL_ONLY }
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class EditorViewModel(
     private val repository: ScanRepository,
     private val performancePreferences: PerformancePreferences,
-    private val currentUserId: String,
 ) : ViewModel() {
 
     private val _performanceConfig = MutableStateFlow(performancePreferences.load())
     val performanceConfig: StateFlow<PerformanceConfig> = _performanceConfig.asStateFlow()
 
-    private val _cloudSyncState = MutableStateFlow(CloudSyncState.SYNCING)
+    private val _cloudSyncState = MutableStateFlow(
+        if (repository.isCloudEnabled) CloudSyncState.SYNCING else CloudSyncState.LOCAL_ONLY
+    )
     val cloudSyncState: StateFlow<CloudSyncState> = _cloudSyncState.asStateFlow()
 
     private val _statusMessage = MutableStateFlow<String?>(null)
@@ -101,26 +102,75 @@ class EditorViewModel(
     private val _errorMessage = MutableStateFlow<String?>(null)
     val errorMessage: StateFlow<String?> = _errorMessage.asStateFlow()
 
-    /**
-     * Real-time Firestore projects stream scoped strictly to [currentUserId] with two-tier
-     * CancellationException / FirebaseFirestoreException unwrapping.
-     */
-    val projects: StateFlow<List<ScanProjectEntity>> = repository.observeUserProjects(currentUserId)
-        .onEach {
-            _cloudSyncState.value = CloudSyncState.SYNCED
-        }
-        .catch { error ->
-            val firestoreError = generateSequence(error) { it.cause }
-                .filterIsInstance<FirebaseFirestoreException>()
-                .firstOrNull()
-            if (firestoreError == null && error is CancellationException) throw error
-            _cloudSyncState.value = CloudSyncState.ERROR
-            _errorMessage.value = firestoreError?.localizedMessage
-                ?: error.localizedMessage
-                ?: "Error al sincronizar proyectos con Firebase."
-            emit(emptyList())
-        }
+    /** Projects of the signed-in account (or of device-only mode), read from local storage. */
+    val projects: StateFlow<List<ScanProjectEntity>> = repository.observeUserProjects()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private var lastCloudErrorShownAt = 0L
+
+    // Declared before init: init starts the listing and a later initializer would reset this field.
+    private var cloudListingJob: Job? = null
+
+    init {
+        if (repository.isCloudEnabled) {
+            viewModelScope.launch {
+                repository.cloudEvents.collect { event ->
+                    when (event) {
+                        CloudEvent.Syncing -> _cloudSyncState.value = CloudSyncState.SYNCING
+                        CloudEvent.Synced -> _cloudSyncState.value = CloudSyncState.SYNCED
+                        is CloudEvent.Failed -> {
+                            _cloudSyncState.value = CloudSyncState.ERROR
+                            reportCloudProblem(event.message)
+                        }
+                    }
+                }
+            }
+            startCloudProjectListing()
+            repository.retryPendingCloudSync()
+        }
+    }
+
+    /** Mirrors the account's cloud projects into local storage while the editor is alive. */
+    private fun startCloudProjectListing() {
+        if (cloudListingJob?.isActive == true) return
+        cloudListingJob = viewModelScope.launch {
+            repository.syncCloudProjectsIntoRoom()
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    Log.w(TAG, "Cloud project listing failed", error)
+                    _cloudSyncState.value = CloudSyncState.ERROR
+                    reportCloudProblem(error.localizedMessage ?: "No se pudo leer la lista de proyectos de la nube.")
+                }
+                .collect {
+                    if (_cloudSyncState.value != CloudSyncState.SYNCING) _cloudSyncState.value = CloudSyncState.SYNCED
+                }
+        }
+    }
+
+    /** Shows cloud problems without flooding the user: at most one message every 20 s. */
+    private fun reportCloudProblem(message: String) {
+        val now = System.currentTimeMillis()
+        if (now - lastCloudErrorShownAt < 20_000L) return
+        lastCloudErrorShownAt = now
+        _errorMessage.value = "Nube: $message Tus cambios están guardados en el dispositivo."
+    }
+
+    /** Retries uploading everything that could not be synchronized (tap on the cloud status). */
+    fun retryCloudSync() {
+        if (!repository.isCloudEnabled) return
+        lastCloudErrorShownAt = 0L
+        val listingWasDown = cloudListingJob?.isActive != true
+        _cloudSyncState.value = CloudSyncState.SYNCING
+        startCloudProjectListing()
+        val scheduled = repository.retryPendingCloudSync()
+        if (scheduled == 0 && !listingWasDown) _cloudSyncState.value = CloudSyncState.SYNCED
+        _activeProjectId.value?.let { startCloudZoneSync(it) }
+    }
+
+    /** One-off error banner raised by the UI layer (camera or picker unavailable, etc.). */
+    fun showError(message: String) {
+        _errorMessage.value = message
+    }
 
     private val _activeProjectId = MutableStateFlow<String?>(null)
     val activeProjectId: StateFlow<String?> = _activeProjectId.asStateFlow()
@@ -162,6 +212,10 @@ class EditorViewModel(
     private val _cameraMode = MutableStateFlow(CameraMode.ORBIT)
     val cameraMode: StateFlow<CameraMode> = _cameraMode.asStateFlow()
 
+    /** Incremented whenever new photos were reconstructed so the viewer re-frames the model. */
+    private val _refitRequest = MutableStateFlow(0)
+    val refitRequest: StateFlow<Int> = _refitRequest.asStateFlow()
+
     private val _highlightedPhoto = MutableStateFlow<ProjectPhotoEntity?>(null)
     val highlightedPhoto: StateFlow<ProjectPhotoEntity?> = _highlightedPhoto.asStateFlow()
 
@@ -172,19 +226,16 @@ class EditorViewModel(
     fun createAndOpenProject(name: String) {
         viewModelScope.launch {
             try {
-                _cloudSyncState.value = CloudSyncState.SYNCING
-                val (created, cloudResult) = repository.createProject(currentUserId, name)
+                val created = repository.createProject(name)
                 _activeProjectId.value = created.id
                 _activeTab.value = EditorTab.VIEWPORT
                 _cameraMode.value = CameraMode.ORBIT
                 _highlightedPhoto.value = null
                 startCloudZoneSync(created.id)
-                reportCloudResult(cloudResult)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to create project", e)
-                _cloudSyncState.value = CloudSyncState.ERROR
                 _errorMessage.value = e.localizedMessage ?: "No se pudo crear el proyecto."
             }
         }
@@ -201,38 +252,27 @@ class EditorViewModel(
 
     private fun startCloudZoneSync(projectId: String) {
         cloudZonesSyncJob?.cancel()
-        cloudZonesSyncJob = viewModelScope.launch {
-            repository.observeAndSyncCloudZones(currentUserId, projectId)
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    _cloudSyncState.value = CloudSyncState.ERROR
-                    _errorMessage.value = firestoreError?.localizedMessage
-                        ?: error.localizedMessage
-                        ?: "Error al sincronizar zonas con Firebase."
-                }
-                .collect {
-                    _cloudSyncState.value = CloudSyncState.SYNCED
-                }
-        }
         cloudNotesSyncJob?.cancel()
-        cloudNotesSyncJob = viewModelScope.launch {
-            repository.observeAndSyncCloudNotes(currentUserId, projectId)
+        if (!repository.isCloudEnabled) return
+        cloudZonesSyncJob = viewModelScope.launch {
+            repository.observeAndSyncCloudZones(projectId)
                 .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
+                    if (error is CancellationException) throw error
+                    Log.w(TAG, "Cloud zone sync failed", error)
                     _cloudSyncState.value = CloudSyncState.ERROR
-                    _errorMessage.value = firestoreError?.localizedMessage
-                        ?: error.localizedMessage
-                        ?: "Error al sincronizar notas 3D con Firebase."
+                    reportCloudProblem(error.localizedMessage ?: "Error al sincronizar zonas.")
                 }
-                .collect {
-                    _cloudSyncState.value = CloudSyncState.SYNCED
+                .collect { }
+        }
+        cloudNotesSyncJob = viewModelScope.launch {
+            repository.observeAndSyncCloudNotes(projectId)
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    Log.w(TAG, "Cloud note sync failed", error)
+                    _cloudSyncState.value = CloudSyncState.ERROR
+                    reportCloudProblem(error.localizedMessage ?: "Error al sincronizar notas 3D.")
                 }
+                .collect { }
         }
     }
 
@@ -250,8 +290,7 @@ class EditorViewModel(
 
     fun renameProject(projectId: String, newName: String) {
         viewModelScope.launch {
-            val result = repository.renameProject(currentUserId, projectId, newName)
-            reportCloudResult(result)
+            repository.renameProject(projectId, newName)
         }
     }
 
@@ -261,8 +300,7 @@ class EditorViewModel(
                 if (_activeProjectId.value == projectId) {
                     closeActiveProject()
                 }
-                val result = repository.deleteProject(currentUserId, projectId)
-                reportCloudResult(result)
+                repository.deleteProject(projectId)
                 _statusMessage.value = "Proyecto eliminado."
             } catch (e: CancellationException) {
                 throw e
@@ -299,42 +337,65 @@ class EditorViewModel(
         _reliefIntensity.value = intensity.coerceIn(0f, 1f)
     }
 
-    fun ingestPhotos(uris: List<Uri>) {
-        val projectId = _activeProjectId.value ?: return
-        if (uris.isEmpty()) return
+    /**
+     * Reconstructs [uris] into the active project. [roomHints] (one per uri, same order) carries the
+     * rooms the person marked during a camera session; null lets the engine detect rooms itself.
+     */
+    fun ingestPhotos(uris: List<Uri>, roomHints: List<Int>? = null, onFinished: ((Boolean) -> Unit)? = null) {
+        val projectId = _activeProjectId.value ?: run {
+            onFinished?.invoke(false)
+            return
+        }
+        val pairs = uris.mapIndexed { i, uri -> uri to roomHints?.getOrNull(i) }.distinctBy { it.first }
+        val unique = pairs.map { it.first }
+        val hints = if (roomHints != null) pairs.map { it.second ?: 0 } else null
+        if (unique.isEmpty()) {
+            onFinished?.invoke(false)
+            return
+        }
 
         batchJob?.cancel()
         batchJob = viewModelScope.launch {
+            var success = false
             try {
-                val (result, cloudResult) = repository.ingestPhotosToProject(
-                    userId = currentUserId,
-                    projectId = projectId,
-                    uris = uris,
-                    onProgress = { progress -> _batchProgress.value = progress }
+                _batchProgress.value = BatchProgress(
+                    stageTitle = "1/3 Analizando fotos",
+                    detail = "Preparando ${unique.size} fotos…",
+                    processedCount = 0,
+                    totalCount = unique.size
                 )
-                _batchProgress.value = null
-                reportCloudResult(cloudResult)
-
+                val result = repository.ingestPhotosToProject(
+                    projectId = projectId,
+                    uris = unique,
+                    onProgress = { progress -> _batchProgress.value = progress },
+                    roomHints = hints
+                )
                 if (result.addedPhotos.isEmpty()) {
-                    _errorMessage.value = "No se encontraron imágenes válidas o compatibles en la selección."
+                    _errorMessage.value = if (result.skippedInvalidCount > 0) {
+                        "No se pudo leer ninguna de las ${result.skippedInvalidCount} imágenes seleccionadas (formato no compatible, archivo dañado o demasiado pequeño)."
+                    } else {
+                        "No se encontraron imágenes válidas o compatibles en la selección."
+                    }
                 } else {
-                    val skippedNote = if (result.skippedInvalidCount > 0) {
-                        " (${result.skippedInvalidCount} omitidas)"
-                    } else ""
-                    _statusMessage.value =
-                        "Reconstruidas ${result.addedPhotos.size} fotos en ${result.updatedZones.size} zonas$skippedNote."
-                }
-                if (!result.aiWarning.isNullOrBlank()) {
-                    _errorMessage.value = "Aviso de análisis IA: ${result.aiWarning}"
+                    success = true
+                    val skippedNote = if (result.skippedInvalidCount > 0) " · ${result.skippedInvalidCount} omitidas" else ""
+                    val newZones = if (result.createdZoneCount > 0) " · ${result.createdZoneCount} zonas nuevas" else ""
+                    val photosLabel = if (result.addedPhotos.size == 1) "1 foto colocada" else "${result.addedPhotos.size} fotos colocadas"
+                    _statusMessage.value = "Modelo 3D actualizado: $photosLabel$newZones$skippedNote."
+                    _refitRequest.value = _refitRequest.value + 1
                 }
             } catch (e: CancellationException) {
-                _batchProgress.value = null
-                _statusMessage.value = "Carga por lotes cancelada por el usuario."
+                _statusMessage.value = "Carga de fotos cancelada."
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Batch photo ingestion failed", e)
-                _batchProgress.value = null
                 _errorMessage.value = e.localizedMessage ?: "Error al procesar el lote de fotografías."
+            } catch (e: OutOfMemoryError) {
+                Log.e(TAG, "Out of memory during ingestion", e)
+                _errorMessage.value = "Memoria insuficiente al procesar las fotos. Prueba con menos fotos por lote."
+            } finally {
+                _batchProgress.value = null
+                onFinished?.invoke(success)
             }
         }
     }
@@ -351,8 +412,7 @@ class EditorViewModel(
                 if (_highlightedPhoto.value?.id == photo.id) {
                     _highlightedPhoto.value = null
                 }
-                val result = repository.deletePhotoAndRegenerateZone(currentUserId, photo)
-                reportCloudResult(result)
+                repository.deletePhotoAndRegenerateZone(photo)
                 _statusMessage.value = "Fotografía eliminada y zona regenerada."
             } catch (e: CancellationException) {
                 throw e
@@ -376,59 +436,50 @@ class EditorViewModel(
         val projectId = _activeProjectId.value ?: return
         val clamped = percent.coerceIn(15, 100)
         viewModelScope.launch {
-            val res = repository.updateProjectViewportState(
-                userId = currentUserId,
+            repository.updateProjectViewportState(
                 projectId = projectId,
                 decimationPercent = clamped
             )
-            reportCloudResult(res)
         }
     }
 
     fun setRenderMode(mode: String) {
         val projectId = _activeProjectId.value ?: return
         viewModelScope.launch {
-            val res = repository.updateProjectViewportState(
-                userId = currentUserId,
+            repository.updateProjectViewportState(
                 projectId = projectId,
                 renderMode = mode
             )
-            reportCloudResult(res)
         }
     }
 
     fun setShowGrid(show: Boolean) {
         val projectId = _activeProjectId.value ?: return
         viewModelScope.launch {
-            val res = repository.updateProjectViewportState(
-                userId = currentUserId,
+            repository.updateProjectViewportState(
                 projectId = projectId,
                 showGrid = show
             )
-            reportCloudResult(res)
         }
     }
 
     fun toggleZoneVisibility(zone: SpatialZoneEntity) {
         viewModelScope.launch {
-            val res = repository.toggleZoneVisibility(currentUserId, zone)
-            reportCloudResult(res)
+            repository.toggleZoneVisibility(zone)
         }
     }
 
     fun isolateZone(zoneId: String) {
         val projectId = _activeProjectId.value ?: return
         viewModelScope.launch {
-            val res = repository.isolateZone(currentUserId, projectId, zoneId)
-            reportCloudResult(res)
+            repository.isolateZone(projectId, zoneId)
         }
     }
 
     fun showAllZones() {
         val projectId = _activeProjectId.value ?: return
         viewModelScope.launch {
-            val res = repository.showAllZones(currentUserId, projectId)
-            reportCloudResult(res)
+            repository.showAllZones(projectId)
         }
     }
 
@@ -452,8 +503,7 @@ class EditorViewModel(
         val projectId = _activeProjectId.value ?: return
         viewModelScope.launch {
             try {
-                val (created, cloudRes) = repository.createManualZone(
-                    userId = currentUserId,
+                val created = repository.createManualZone(
                     projectId = projectId,
                     name = name,
                     zoneType = zoneType,
@@ -467,7 +517,6 @@ class EditorViewModel(
                     wallMaterial = wallMaterial,
                     ceilingMaterial = ceilingMaterial,
                 )
-                reportCloudResult(cloudRes)
                 _statusMessage.value = "Zona '${created.name}' creada en el modelo 3D."
             } catch (e: CancellationException) {
                 throw e
@@ -481,8 +530,7 @@ class EditorViewModel(
     fun updateZoneDetails(zone: SpatialZoneEntity) {
         viewModelScope.launch {
             try {
-                val cloudRes = repository.updateZoneDetails(currentUserId, zone)
-                reportCloudResult(cloudRes)
+                repository.updateZoneDetails(zone)
                 _statusMessage.value = "Zona '${zone.name}' actualizada."
             } catch (e: CancellationException) {
                 throw e
@@ -496,8 +544,7 @@ class EditorViewModel(
     fun deleteZone(zone: SpatialZoneEntity) {
         viewModelScope.launch {
             try {
-                val cloudRes = repository.deleteZone(currentUserId, zone)
-                reportCloudResult(cloudRes)
+                repository.deleteZone(zone)
                 _statusMessage.value = "Zona '${zone.name}' eliminada."
             } catch (e: CancellationException) {
                 throw e
@@ -521,8 +568,7 @@ class EditorViewModel(
         val projectId = _activeProjectId.value ?: return
         viewModelScope.launch {
             try {
-                val (created, cloudRes) = repository.createNote(
-                    userId = currentUserId,
+                val created = repository.createNote(
                     projectId = projectId,
                     zoneId = zoneId,
                     title = title,
@@ -534,7 +580,6 @@ class EditorViewModel(
                     posZ = posZ,
                 )
                 _showFloatingLabels.value = true
-                reportCloudResult(cloudRes)
                 _statusMessage.value = "Nota 3D '${created.title}' añadida."
             } catch (e: CancellationException) {
                 throw e
@@ -548,8 +593,7 @@ class EditorViewModel(
     fun updateNote(note: SpatialNoteEntity) {
         viewModelScope.launch {
             try {
-                val cloudRes = repository.updateNote(currentUserId, note)
-                reportCloudResult(cloudRes)
+                repository.updateNote(note)
                 _statusMessage.value = "Nota '${note.title}' actualizada."
             } catch (e: CancellationException) {
                 throw e
@@ -563,8 +607,7 @@ class EditorViewModel(
     fun deleteNote(note: SpatialNoteEntity) {
         viewModelScope.launch {
             try {
-                val cloudRes = repository.deleteNote(currentUserId, note)
-                reportCloudResult(cloudRes)
+                repository.deleteNote(note)
                 _statusMessage.value = "Nota '${note.title}' eliminada."
             } catch (e: CancellationException) {
                 throw e
@@ -696,7 +739,6 @@ class EditorViewModel(
             if (proj != null && (proj.triangleCount != stats.triangles || proj.vertexCount != stats.vertices)) {
                 viewModelScope.launch {
                     repository.updateProjectViewportState(
-                        userId = currentUserId,
                         projectId = projectId,
                         vertexCount = stats.vertices,
                         triangleCount = stats.triangles,
@@ -714,9 +756,7 @@ class EditorViewModel(
         val projectId = _activeProjectId.value ?: return
         viewModelScope.launch {
             try {
-                _cloudSyncState.value = CloudSyncState.SYNCING
-                val cloudRes = repository.updateProjectViewportState(
-                    userId = currentUserId,
+                repository.updateProjectViewportState(
                     projectId = projectId,
                     cameraStateJson = cameraJson,
                     vertexCount = _telemetry.value.vertices,
@@ -727,15 +767,15 @@ class EditorViewModel(
                 if (thumbnailDataUrl.isNotBlank()) {
                     repository.saveProjectThumbnailBase64(projectId, thumbnailDataUrl)
                 }
-                reportCloudResult(cloudRes)
-                if (cloudRes.isSuccess) {
-                    _statusMessage.value = "Proyecto guardado y sincronizado con Firebase."
+                _statusMessage.value = if (repository.isCloudEnabled) {
+                    "Proyecto guardado (se sincroniza con la nube en segundo plano)."
+                } else {
+                    "Proyecto guardado en el dispositivo."
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed saving project snapshot", e)
-                _cloudSyncState.value = CloudSyncState.ERROR
                 _errorMessage.value = "Error al guardar el proyecto."
             }
         }
@@ -770,8 +810,7 @@ class EditorViewModel(
     fun importProjectJson(uri: Uri) {
         viewModelScope.launch {
             try {
-                val (imported, cloudRes) = repository.importJson(currentUserId, uri)
-                reportCloudResult(cloudRes)
+                val imported = repository.importJson(uri)
                 _statusMessage.value = "Proyecto '${imported.name}' importado (${imported.photoCount} fotos)."
             } catch (e: CancellationException) {
                 throw e
@@ -788,17 +827,6 @@ class EditorViewModel(
 
     fun clearErrorMessage() {
         _errorMessage.value = null
-    }
-
-    private fun reportCloudResult(result: Result<Unit>) {
-        if (result.isSuccess) {
-            _cloudSyncState.value = CloudSyncState.SYNCED
-        } else {
-            _cloudSyncState.value = CloudSyncState.ERROR
-            val err = result.exceptionOrNull()
-            _errorMessage.value = err?.localizedMessage
-                ?: "No se pudo sincronizar con Firebase Firestore."
-        }
     }
 
     /**

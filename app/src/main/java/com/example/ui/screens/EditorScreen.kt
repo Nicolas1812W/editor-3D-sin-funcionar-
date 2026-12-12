@@ -54,6 +54,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -104,6 +105,7 @@ fun EditorScreen(
     onBackToLibrary: () -> Unit,
     onPickFromGallery: () -> Unit,
     onPickFromFiles: () -> Unit,
+    onTakePhoto: () -> Unit,
     onExportJsonClick: () -> Unit,
     onExportGlbClick: () -> Unit,
 ) {
@@ -143,11 +145,18 @@ fun EditorScreen(
         viewportController.setPaused(activeTab != EditorTab.VIEWPORT)
     }
 
-    // Push full scene payload whenever zones, photos, notes, or project changes
-    val sceneSignature = remember(project.id, zones, photos, notes) {
-        listOf(project.id, zones, photos, notes)
+    // Push full scene payload whenever zones, photos, notes, or project changes.
+    // The camera is only re-framed the first time a project shows geometry or right after a
+    // photo reconstruction finishes, so ordinary edits never yank the user's viewpoint away.
+    val refitRequest by viewModel.refitRequest.collectAsState()
+    var framedProjectId by remember { mutableStateOf<String?>(null) }
+    var appliedRefitRequest by remember { mutableStateOf(refitRequest) }
+    val sceneSignature = remember(project.id, zones, photos, notes, refitRequest) {
+        listOf(project.id, zones, photos, notes, refitRequest)
     }
     LaunchedEffect(sceneSignature) {
+        val firstFrameForProject = zones.isNotEmpty() && framedProjectId != project.id
+        val reconstructionFinished = zones.isNotEmpty() && refitRequest != appliedRefitRequest
         val payload = viewModel.buildScenePayloadJson(
             project = project,
             zones = zones,
@@ -157,9 +166,11 @@ fun EditorScreen(
             layerVisibility = layerVisibility,
             reliefIntensity = reliefIntensity,
             filesDirPath = context.filesDir.absolutePath,
-            refitCamera = zones.isNotEmpty()
+            refitCamera = firstFrameForProject || reconstructionFinished
         )
         viewportController.loadScene(payload)
+        if (zones.isNotEmpty()) framedProjectId = project.id
+        appliedRefitRequest = refitRequest
     }
 
     // Instant floating labels visibility sync without rebuilding 3D geometry
@@ -227,6 +238,16 @@ fun EditorScreen(
             },
             onNotePinClick = { noteId ->
                 notes.firstOrNull { it.id == noteId }?.let { editingNote = it }
+            },
+            onEngineError = { code, _ ->
+                viewModel.showError(
+                    when (code) {
+                        "NO_WEBGL2" -> "Este dispositivo no admite WebGL2: el visor 3D no está disponible, " +
+                            "pero el escaneo funciona y puedes exportar el modelo (GLB/JSON)."
+                        "RENDER_PROCESS_GONE" -> "El visor 3D se cerró varias veces. Cierra y vuelve a abrir el proyecto."
+                        else -> "El visor 3D no pudo iniciarse en este dispositivo."
+                    }
+                )
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -984,7 +1005,8 @@ fun EditorScreen(
         PhotoSourcePickerDialog(
             onDismiss = { showPhotoSourceDialog = false },
             onPickFromGallery = onPickFromGallery,
-            onPickFromFiles = onPickFromFiles
+            onPickFromFiles = onPickFromFiles,
+            onTakePhoto = onTakePhoto
         )
     }
 

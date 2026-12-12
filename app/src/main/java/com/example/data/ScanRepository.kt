@@ -3,10 +3,12 @@ package com.example.data
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
-import com.example.ai.ArchitecturalVisionAnalyzer
+import androidx.room.withTransaction
+import com.example.data.cloud.CloudEvent
 import com.example.data.cloud.CloudScanProject
 import com.example.data.cloud.CloudSpatialNote
 import com.example.data.cloud.CloudSpatialZone
+import com.example.data.cloud.CloudSyncQueue
 import com.example.data.cloud.CloudSyncRepository
 import com.example.data.db.AppDatabase
 import com.example.data.db.ProjectPhotoEntity
@@ -15,72 +17,99 @@ import com.example.data.db.SpatialNoteEntity
 import com.example.data.db.SpatialZoneEntity
 import com.example.engine.BatchIngestionResult
 import com.example.engine.BatchProgress
+import com.example.engine.GeometricReconstructionAnalyzer
 import com.example.engine.SpatialPhotogrammetryEngine
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Collections
 import java.util.UUID
 
 /**
- * Single source of truth coordinating Firestore cloud sync (per authenticated user),
- * Room local persistence for compressed textures/thumbnails, spatial photogrammetry batch
- * ingestion, Gemini architectural analysis, and .json/.glb export.
+ * Single source of truth for projects, zones, photos and notes.
+ *
+ * Room is authoritative: every operation completes locally first and the UI updates immediately,
+ * also without network or without a Google account ([cloudSync] == null, device-only mode).
+ * When signed in, changes are mirrored to Firestore through a background [CloudSyncQueue]; cloud
+ * snapshots are merged back only for projects that have no newer local changes.
  */
 class ScanRepository(
     private val context: Context,
-    private val cloudSync: CloudSyncRepository,
+    private val cloudSync: CloudSyncRepository?,
+    private val ownerId: String,
 ) {
 
     private val db = AppDatabase.getInstance(context)
     private val dao = db.scanDao()
-    private val visionAnalyzer = ArchitecturalVisionAnalyzer()
-    private val engine = SpatialPhotogrammetryEngine(context, visionAnalyzer)
+    private val engine = SpatialPhotogrammetryEngine(context)
     private val backupExporter = ProjectBackupExporter(context)
+    private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val retryInFlight: MutableSet<String> = Collections.synchronizedSet(HashSet())
+
+    private val queue: CloudSyncQueue? = cloudSync?.let {
+        CloudSyncQueue(
+            prefs = context.getSharedPreferences("cloud_sync_${ownerId.hashCode()}", Context.MODE_PRIVATE),
+            scope = syncScope
+        ).also { q -> q.onRecovered = { retryPendingCloudSync() } }
+    }
+
+    val isCloudEnabled: Boolean get() = cloudSync != null
+
+    /** Background sync status (empty flow in device-only mode). */
+    val cloudEvents: Flow<CloudEvent> = queue?.events ?: emptyFlow()
+
+    // ---------------------------------------------------------------------------------------------
+    // Observation
+    // ---------------------------------------------------------------------------------------------
+
+    /** Projects of the current owner, straight from Room (works offline). */
+    fun observeUserProjects(): Flow<List<ScanProjectEntity>> = dao.observeProjectsForOwner(ownerId)
 
     /**
-     * Streams the authenticated user's projects from Firestore, merging them safely into local
-     * Room storage without triggering SQLite CASCADE deletes on local photos/zones.
+     * Mirrors the owner's cloud project list into Room. Emits the number of cloud projects each time
+     * the cloud list changes; errors propagate to the collector.
      */
-    fun observeUserProjects(userId: String): Flow<List<ScanProjectEntity>> =
-        cloudSync.observeUserProjects(userId).map { cloudProjects ->
+    fun syncCloudProjectsIntoRoom(): Flow<Int> {
+        val cloud = cloudSync ?: return emptyFlow()
+        return cloud.observeUserProjects(ownerId).map { cloudProjects ->
             withContext(Dispatchers.IO) {
-                cloudProjects.map { cloud ->
-                    mergeCloudProjectIntoRoom(cloud)
-                }.sortedByDescending { it.updatedAt }
-            }
-        }
-
-    /**
-     * Streams spatial zones for an open project from Firestore and merges them safely into Room
-     * so cross-device sign-in immediately reconstructs the 3D topology in the WebGL2 viewport.
-     */
-    fun observeAndSyncCloudZones(userId: String, projectId: String): Flow<List<SpatialZoneEntity>> =
-        cloudSync.observeProjectZones(userId, projectId).map { cloudZones ->
-            withContext(Dispatchers.IO) {
-                if (dao.getProjectById(projectId) != null) {
-                    cloudZones.map { cz ->
-                        mergeCloudZoneIntoRoom(projectId, cz)
-                    }
-                } else {
-                    emptyList()
+                for (cp in cloudProjects) {
+                    if (queue?.isLocallyAhead(cp.id) == true) continue
+                    mergeCloudProjectIntoRoom(cp)
                 }
+                cloudProjects.size
             }
         }
+    }
 
-    fun observeAndSyncCloudNotes(userId: String, projectId: String): Flow<List<SpatialNoteEntity>> =
-        cloudSync.observeProjectNotes(userId, projectId).map { cloudNotes ->
+    fun observeAndSyncCloudZones(projectId: String): Flow<Int> {
+        val cloud = cloudSync ?: return emptyFlow()
+        return cloud.observeProjectZones(ownerId, projectId).map { cloudZones ->
             withContext(Dispatchers.IO) {
-                if (dao.getProjectById(projectId) != null) {
-                    cloudNotes.map { cn ->
-                        mergeCloudNoteIntoRoom(projectId, cn)
-                    }
-                } else {
-                    emptyList()
+                if (dao.getProjectById(projectId) != null && queue?.isLocallyAhead(projectId) != true) {
+                    for (cz in cloudZones) mergeCloudZoneIntoRoom(projectId, cz)
                 }
+                cloudZones.size
             }
         }
+    }
+
+    fun observeAndSyncCloudNotes(projectId: String): Flow<Int> {
+        val cloud = cloudSync ?: return emptyFlow()
+        return cloud.observeProjectNotes(ownerId, projectId).map { cloudNotes ->
+            withContext(Dispatchers.IO) {
+                if (dao.getProjectById(projectId) != null && queue?.isLocallyAhead(projectId) != true) {
+                    for (cn in cloudNotes) mergeCloudNoteIntoRoom(projectId, cn)
+                }
+                cloudNotes.size
+            }
+        }
+    }
 
     fun observeProject(projectId: String): Flow<ScanProjectEntity?> = dao.observeProject(projectId)
 
@@ -90,37 +119,110 @@ class ScanRepository(
 
     fun observeNotes(projectId: String): Flow<List<SpatialNoteEntity>> = dao.observeNotesForProject(projectId)
 
-    suspend fun createProject(userId: String, name: String): Pair<ScanProjectEntity, Result<Unit>> {
+    // ---------------------------------------------------------------------------------------------
+    // Cloud helpers
+    // ---------------------------------------------------------------------------------------------
+
+    private fun enqueueCloud(projectId: String, label: String, block: suspend (CloudSyncRepository) -> Result<Unit>) {
+        val cloud = cloudSync ?: return
+        val q = queue ?: return
+        q.enqueue(projectId, label) { block(cloud) }
+    }
+
+    private fun enqueueProjectUpsert(project: ScanProjectEntity) {
+        enqueueCloud(project.id, "proyecto") { it.upsertProject(ownerId, project) }
+    }
+
+    /**
+     * Re-uploads every project whose last cloud write failed and retries pending deletions.
+     * Safe to call often: projects already being retried are skipped.
+     */
+    /** Re-sends every project that failed to sync. Returns how many uploads were (re)queued or are in flight. */
+    fun retryPendingCloudSync(): Int {
+        val q = queue ?: return 0
+        var scheduled = 0
+        for (projectId in q.pendingDeletes()) {
+            scheduled++
+            if (!retryInFlight.add("del:$projectId")) continue
+            enqueueCloud(projectId, "borrado") { cloud ->
+                try {
+                    val res = cloud.deleteProject(ownerId, projectId)
+                    if (res.isSuccess) q.clearDeleted(projectId)
+                    res
+                } finally {
+                    retryInFlight.remove("del:$projectId")
+                }
+            }
+        }
+        for (projectId in q.dirtyProjects()) {
+            scheduled++
+            if (!retryInFlight.add(projectId)) continue
+            enqueueCloud(projectId, "reintento") { cloud ->
+                try {
+                    val res = pushWholeProject(cloud, projectId)
+                    if (res.isSuccess) q.clearDirty(projectId)
+                    res
+                } finally {
+                    retryInFlight.remove(projectId)
+                }
+            }
+        }
+        return scheduled
+    }
+
+    private suspend fun pushWholeProject(cloud: CloudSyncRepository, projectId: String): Result<Unit> {
+        val project = dao.getProjectById(projectId) ?: return Result.success(Unit)
+        if (project.ownerId != ownerId) return Result.success(Unit)
+        val zones = dao.getZonesForProject(projectId)
+        val notes = dao.getNotesForProject(projectId)
+        cloud.upsertProject(ownerId, project).onFailure { return Result.failure(it) }
+        if (zones.isNotEmpty()) cloud.upsertZones(ownerId, projectId, zones).onFailure { return Result.failure(it) }
+        cloud.pruneZones(ownerId, projectId, zones.map { it.id }.toSet()).onFailure { return Result.failure(it) }
+        if (notes.isNotEmpty()) cloud.upsertNotes(ownerId, projectId, notes).onFailure { return Result.failure(it) }
+        cloud.pruneNotes(ownerId, projectId, notes.map { it.id }.toSet()).onFailure { return Result.failure(it) }
+        return Result.success(Unit)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Projects
+    // ---------------------------------------------------------------------------------------------
+
+    suspend fun createProject(name: String): ScanProjectEntity = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val project = ScanProjectEntity(
             id = UUID.randomUUID().toString(),
             name = name.trim().ifBlank { "Proyecto 3D" }.take(120),
             createdAt = now,
             updatedAt = now,
+            ownerId = ownerId,
         )
         dao.upsertProject(project)
-        val cloudResult = cloudSync.upsertProject(userId, project)
-        return project to cloudResult
+        enqueueProjectUpsert(project)
+        project
     }
 
-    suspend fun renameProject(userId: String, projectId: String, newName: String): Result<Unit> {
-        val existing = dao.getProjectById(projectId) ?: return Result.success(Unit)
+    suspend fun renameProject(projectId: String, newName: String) = withContext(Dispatchers.IO) {
+        val existing = dao.getProjectById(projectId) ?: return@withContext
         val clean = newName.trim().take(120)
-        if (clean.isEmpty()) return Result.success(Unit)
+        if (clean.isEmpty()) return@withContext
         val updated = existing.copy(name = clean, updatedAt = System.currentTimeMillis())
         dao.updateProject(updated)
-        return cloudSync.upsertProject(userId, updated)
+        enqueueProjectUpsert(updated)
     }
 
-    suspend fun deleteProject(userId: String, projectId: String): Result<Unit> = withContext(Dispatchers.IO) {
-        val cloudResult = cloudSync.deleteProject(userId, projectId)
+    suspend fun deleteProject(projectId: String) = withContext(Dispatchers.IO) {
         dao.deleteProjectById(projectId)
         File(context.filesDir, "projects/$projectId").deleteRecursively()
-        cloudResult
+        val q = queue ?: return@withContext
+        q.markDeleted(projectId)
+        enqueueCloud(projectId, "borrado") { cloud ->
+            val res = cloud.deleteProject(ownerId, projectId)
+            if (res.isSuccess) q.clearDeleted(projectId)
+            res
+        }
     }
 
     suspend fun updateProjectViewportState(
-        userId: String,
         projectId: String,
         decimationPercent: Int? = null,
         renderMode: String? = null,
@@ -130,8 +232,8 @@ class ScanRepository(
         triangleCount: Int? = null,
         originalTriangleCount: Int? = null,
         syncToCloud: Boolean = true,
-    ): Result<Unit> {
-        val current = dao.getProjectById(projectId) ?: return Result.success(Unit)
+    ) = withContext(Dispatchers.IO) {
+        val current = dao.getProjectById(projectId) ?: return@withContext
         val updated = current.copy(
             decimationPercent = decimationPercent ?: current.decimationPercent,
             renderMode = renderMode ?: current.renderMode,
@@ -143,17 +245,17 @@ class ScanRepository(
             updatedAt = System.currentTimeMillis()
         )
         dao.updateProject(updated)
-        return if (syncToCloud) {
-            cloudSync.upsertProject(userId, updated)
-        } else {
-            Result.success(Unit)
-        }
+        if (syncToCloud) enqueueProjectUpsert(updated)
     }
 
     suspend fun saveProjectThumbnailBase64(projectId: String, dataUrl: String) = withContext(Dispatchers.IO) {
         val pureBase64 = dataUrl.substringAfter(",", dataUrl)
         if (pureBase64.isBlank()) return@withContext
-        val bytes = Base64.decode(pureBase64, Base64.DEFAULT)
+        val bytes = try {
+            Base64.decode(pureBase64, Base64.DEFAULT)
+        } catch (_: IllegalArgumentException) {
+            return@withContext
+        }
         val dir = File(context.filesDir, "projects/$projectId").apply { mkdirs() }
         val thumbFile = File(dir, "preview_3d.jpg")
         thumbFile.writeBytes(bytes)
@@ -166,13 +268,29 @@ class ScanRepository(
         )
     }
 
-    suspend fun toggleZoneVisibility(userId: String, zone: SpatialZoneEntity): Result<Unit> {
-        val updated = zone.copy(isVisible = !zone.isVisible, isIsolated = false)
-        saveZoneSafe(updated)
-        return cloudSync.upsertZones(userId, zone.projectId, listOf(updated))
+    private suspend fun refreshProjectCounters(projectId: String): ScanProjectEntity? {
+        val proj = dao.getProjectById(projectId) ?: return null
+        val updated = proj.copy(
+            photoCount = dao.getPhotosForProject(projectId).size,
+            zoneCount = dao.getZonesForProject(projectId).size,
+            updatedAt = System.currentTimeMillis()
+        )
+        dao.updateProject(updated)
+        return updated
     }
 
-    suspend fun isolateZone(userId: String, projectId: String, targetZoneId: String): Result<Unit> {
+    // ---------------------------------------------------------------------------------------------
+    // Zones
+    // ---------------------------------------------------------------------------------------------
+
+    suspend fun toggleZoneVisibility(zone: SpatialZoneEntity) = withContext(Dispatchers.IO) {
+        val current = dao.getZoneById(zone.id) ?: zone
+        val updated = current.copy(isVisible = !current.isVisible, isIsolated = false)
+        saveZoneSafe(updated)
+        enqueueCloud(zone.projectId, "zona") { it.upsertZones(ownerId, zone.projectId, listOf(updated)) }
+    }
+
+    suspend fun isolateZone(projectId: String, targetZoneId: String) = withContext(Dispatchers.IO) {
         val zones = dao.getZonesForProject(projectId)
         val alreadyIsolated = zones.firstOrNull { it.id == targetZoneId }?.isIsolated == true
         val updated = if (alreadyIsolated) {
@@ -184,18 +302,17 @@ class ScanRepository(
             }
         }
         saveZonesSafe(updated)
-        return cloudSync.upsertZones(userId, projectId, updated)
+        enqueueCloud(projectId, "zonas") { it.upsertZones(ownerId, projectId, updated) }
     }
 
-    suspend fun showAllZones(userId: String, projectId: String): Result<Unit> {
+    suspend fun showAllZones(projectId: String) = withContext(Dispatchers.IO) {
         val zones = dao.getZonesForProject(projectId)
         val updated = zones.map { it.copy(isVisible = true, isIsolated = false) }
         saveZonesSafe(updated)
-        return cloudSync.upsertZones(userId, projectId, updated)
+        enqueueCloud(projectId, "zonas") { it.upsertZones(ownerId, projectId, updated) }
     }
 
     suspend fun createManualZone(
-        userId: String,
         projectId: String,
         name: String,
         zoneType: String,
@@ -208,24 +325,27 @@ class ScanRepository(
         floorMaterial: String,
         wallMaterial: String,
         ceilingMaterial: String,
-    ): Pair<SpatialZoneEntity, Result<Unit>> = withContext(Dispatchers.IO) {
+    ): SpatialZoneEntity = withContext(Dispatchers.IO) {
         val existingZones = dao.getZonesForProject(projectId)
         val orderIdx = existingZones.size
-        // Position new manual zone neatly adjacent to existing zones without overlapping
-        val maxX = existingZones.maxOfOrNull { it.originX + it.width * 0.5f } ?: (-width * 0.5f - 1.2f)
-        val originX = if (existingZones.isEmpty()) 0f else maxX + width * 0.5f + 1.2f
-        val originY = floorLevel * 3.1f
+        val safeWidth = width.coerceIn(1.0f, 50f)
+        val maxX = existingZones.maxOfOrNull { z ->
+            val (hx, _) = GeometricReconstructionAnalyzer.rotatedHalfExtents(z.width, z.length, z.headingDeg)
+            z.originX + hx
+        }
+        val originX = if (maxX == null) 0f else maxX + safeWidth * 0.5f + 1.2f
+        val level = floorLevel.coerceIn(-10, 200)
         val newZone = SpatialZoneEntity(
             id = UUID.randomUUID().toString(),
             projectId = projectId,
             name = name.trim().ifBlank { "Zona ${orderIdx + 1}" }.take(120),
             zoneType = zoneType,
-            floorLevel = floorLevel.coerceIn(-10, 200),
+            floorLevel = level,
             colorHex = colorHex,
             originX = originX,
-            originY = originY,
+            originY = level * 3.1f,
             originZ = 0f,
-            width = width.coerceIn(1.0f, 50f),
+            width = safeWidth,
             height = height.coerceIn(1.5f, 15f),
             length = length.coerceIn(1.0f, 50f),
             headingDeg = headingDeg,
@@ -239,77 +359,64 @@ class ScanRepository(
             orderIndex = orderIdx
         )
         saveZoneSafe(newZone)
-
-        var cloudResult: Result<Unit> = Result.success(Unit)
-        val proj = dao.getProjectById(projectId)
+        val proj = refreshProjectCounters(projectId)
         if (proj != null) {
-            val allZones = dao.getZonesForProject(projectId)
-            val updatedProj = proj.copy(zoneCount = allZones.size, updatedAt = System.currentTimeMillis())
-            dao.updateProject(updatedProj)
-            cloudResult = cloudSync.upsertProject(userId, updatedProj)
-            if (cloudResult.isSuccess) {
-                cloudResult = cloudSync.upsertZones(userId, projectId, listOf(newZone))
-            }
+            enqueueProjectUpsert(proj)
+            enqueueCloud(projectId, "zona") { it.upsertZones(ownerId, projectId, listOf(newZone)) }
         }
-        newZone to cloudResult
+        newZone
     }
 
-    suspend fun updateZoneDetails(
-        userId: String,
-        zone: SpatialZoneEntity
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun updateZoneDetails(zone: SpatialZoneEntity) = withContext(Dispatchers.IO) {
+        val current = dao.getZoneById(zone.id)
+        val level = zone.floorLevel.coerceIn(-10, 200)
+        val newWidth = zone.width.coerceIn(1.0f, 50f)
+        val newLength = zone.length.coerceIn(1.0f, 50f)
+        val elements = if (current != null) {
+            GeometricReconstructionAnalyzer.reanchorElements(zone.elementsJson, current.width, current.length, newWidth, newLength)
+        } else {
+            zone.elementsJson
+        }
         val sanitized = zone.copy(
             name = zone.name.trim().ifBlank { "Zona" }.take(120),
-            floorLevel = zone.floorLevel.coerceIn(-10, 200),
-            originY = zone.floorLevel.coerceIn(-10, 200) * 3.1f,
-            width = zone.width.coerceIn(1.0f, 50f),
+            floorLevel = level,
+            originY = level * 3.1f,
+            width = newWidth,
             height = zone.height.coerceIn(1.5f, 15f),
-            length = zone.length.coerceIn(1.0f, 50f),
+            length = newLength,
             floorMaterial = zone.floorMaterial.trim().ifBlank { "Pavimento arquitectónico" }.take(120),
             wallMaterial = zone.wallMaterial.trim().ifBlank { "Muro estructural" }.take(120),
             ceilingMaterial = zone.ceilingMaterial.trim().ifBlank { "Techo plano" }.take(120),
+            elementsJson = elements,
         )
         saveZoneSafe(sanitized)
-        cloudSync.upsertZones(userId, sanitized.projectId, listOf(sanitized))
+        enqueueCloud(sanitized.projectId, "zona") { it.upsertZones(ownerId, sanitized.projectId, listOf(sanitized)) }
     }
 
-    suspend fun deleteZone(
-        userId: String,
-        zone: SpatialZoneEntity
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun deleteZone(zone: SpatialZoneEntity) = withContext(Dispatchers.IO) {
         val photosInZone = dao.getPhotosForZone(zone.id)
-        for (p in photosInZone) {
-            File(p.texturePath).delete()
-            File(p.thumbPath).delete()
-            if (p.floorTexturePath.isNotBlank()) File(p.floorTexturePath).delete()
-            if (p.ceilingTexturePath.isNotBlank()) File(p.ceilingTexturePath).delete()
-        }
         val notesInZone = dao.getNotesForProject(zone.projectId).filter { it.zoneId == zone.id }
-        for (n in notesInZone) {
-            cloudSync.deleteNote(userId, zone.projectId, n.id)
+        db.withTransaction {
+            dao.deleteNotesForZone(zone.id)
+            dao.deleteZoneById(zone.id)
         }
-        dao.deleteNotesForZone(zone.id)
-        dao.deleteZoneById(zone.id)
-
-        var cloudResult = cloudSync.deleteZone(userId, zone.projectId, zone.id)
-        val proj = dao.getProjectById(zone.projectId)
-        if (proj != null) {
-            val allPhotos = dao.getPhotosForProject(zone.projectId)
-            val allZones = dao.getZonesForProject(zone.projectId)
-            val updatedProj = proj.copy(
-                photoCount = allPhotos.size,
-                zoneCount = allZones.size,
-                updatedAt = System.currentTimeMillis()
-            )
-            dao.updateProject(updatedProj)
-            val projRes = cloudSync.upsertProject(userId, updatedProj)
-            if (cloudResult.isSuccess) cloudResult = projRes
+        photosInZone.forEach { deletePhotoFiles(it) }
+        val proj = refreshProjectCounters(zone.projectId)
+        enqueueCloud(zone.projectId, "borrar zona") { cloud ->
+            for (n in notesInZone) {
+                val r = cloud.deleteNote(ownerId, zone.projectId, n.id)
+                if (r.isFailure) return@enqueueCloud r
+            }
+            cloud.deleteZone(ownerId, zone.projectId, zone.id)
         }
-        cloudResult
+        if (proj != null) enqueueProjectUpsert(proj)
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // Notes
+    // ---------------------------------------------------------------------------------------------
 
     suspend fun createNote(
-        userId: String,
         projectId: String,
         zoneId: String,
         title: String,
@@ -319,7 +426,7 @@ class ScanRepository(
         posX: Float,
         posY: Float,
         posZ: Float,
-    ): Pair<SpatialNoteEntity, Result<Unit>> = withContext(Dispatchers.IO) {
+    ): SpatialNoteEntity = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val note = SpatialNoteEntity(
             id = UUID.randomUUID().toString(),
@@ -336,130 +443,115 @@ class ScanRepository(
             updatedAt = now
         )
         dao.upsertNote(note)
-        val proj = dao.getProjectById(projectId)
-        var cloudResult: Result<Unit> = Result.success(Unit)
-        if (proj != null) {
-            cloudResult = cloudSync.upsertProject(userId, proj)
-        }
-        if (cloudResult.isSuccess) {
-            cloudResult = cloudSync.upsertNotes(userId, projectId, listOf(note))
-        }
-        note to cloudResult
+        dao.getProjectById(projectId)?.let { enqueueProjectUpsert(it) }
+        enqueueCloud(projectId, "nota") { it.upsertNotes(ownerId, projectId, listOf(note)) }
+        note
     }
 
-    suspend fun updateNote(
-        userId: String,
-        note: SpatialNoteEntity
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun updateNote(note: SpatialNoteEntity) = withContext(Dispatchers.IO) {
         val sanitized = note.copy(
             title = note.title.trim().ifBlank { "Nota 3D" }.take(80),
             description = note.description.trim().take(300),
             updatedAt = System.currentTimeMillis()
         )
-        if (dao.getNoteById(sanitized.id) != null) {
-            dao.updateNote(sanitized)
-        } else {
-            dao.upsertNote(sanitized)
-        }
-        cloudSync.upsertNotes(userId, sanitized.projectId, listOf(sanitized))
+        if (dao.getNoteById(sanitized.id) != null) dao.updateNote(sanitized) else dao.upsertNote(sanitized)
+        enqueueCloud(sanitized.projectId, "nota") { it.upsertNotes(ownerId, sanitized.projectId, listOf(sanitized)) }
     }
 
-    suspend fun deleteNote(
-        userId: String,
-        note: SpatialNoteEntity
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun deleteNote(note: SpatialNoteEntity) = withContext(Dispatchers.IO) {
         dao.deleteNoteById(note.id)
-        cloudSync.deleteNote(userId, note.projectId, note.id)
+        enqueueCloud(note.projectId, "borrar nota") { it.deleteNote(ownerId, note.projectId, note.id) }
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Photos
+    // ---------------------------------------------------------------------------------------------
+
+    /**
+     * Runs the photo-to-3D pipeline and stores the result atomically. Returns as soon as the data is
+     * saved on the device; the cloud copy is updated in the background.
+     */
     suspend fun ingestPhotosToProject(
-        userId: String,
         projectId: String,
         uris: List<Uri>,
         onProgress: (BatchProgress) -> Unit,
-    ): Pair<BatchIngestionResult, Result<Unit>> {
-        val existingZones = dao.getZonesForProject(projectId)
-        val existingPhotos = dao.getPhotosForProject(projectId)
+        roomHints: List<Int>? = null,
+    ): BatchIngestionResult {
+        val existingZones = withContext(Dispatchers.IO) { dao.getZonesForProject(projectId) }
+        val existingPhotos = withContext(Dispatchers.IO) { dao.getPhotosForProject(projectId) }
 
         val result = engine.ingestPhotoBatch(
             projectId = projectId,
             uris = uris,
             existingZones = existingZones,
             existingPhotos = existingPhotos,
-            onProgress = onProgress
+            onProgress = onProgress,
+            roomHints = roomHints
         )
+        if (result.addedPhotos.isEmpty() && result.updatedZones.isEmpty()) return result
 
-        if (result.updatedZones.isNotEmpty()) {
-            saveZonesSafe(result.updatedZones)
-        }
-        if (result.addedPhotos.isNotEmpty()) {
-            dao.upsertPhotos(result.addedPhotos)
-        }
-
-        var cloudResult: Result<Unit> = Result.success(Unit)
-        val currentProject = dao.getProjectById(projectId)
-        if (currentProject != null) {
-            val allPhotos = dao.getPhotosForProject(projectId)
-            val allZones = dao.getZonesForProject(projectId)
-            val updatedProject = currentProject.copy(
-                photoCount = allPhotos.size,
-                zoneCount = allZones.size,
-                updatedAt = System.currentTimeMillis()
-            )
-            dao.updateProject(updatedProject)
-            // Ensure parent project exists in Firestore before syncing child zones
-            cloudResult = cloudSync.upsertProject(userId, updatedProject)
-            if (cloudResult.isSuccess && result.updatedZones.isNotEmpty()) {
-                cloudResult = cloudSync.upsertZones(userId, projectId, result.updatedZones)
+        val updatedProject = withContext(Dispatchers.IO) {
+            if (dao.getProjectById(projectId) == null) {
+                // The project was deleted while the photos were being processed
+                result.addedPhotos.forEach { deletePhotoFiles(it) }
+                return@withContext null
             }
+            try {
+                db.withTransaction {
+                    saveZonesSafe(result.updatedZones)
+                    if (result.addedPhotos.isNotEmpty()) dao.upsertPhotos(result.addedPhotos)
+                }
+            } catch (e: Exception) {
+                result.addedPhotos.forEach { deletePhotoFiles(it) }
+                throw e
+            }
+            refreshProjectCounters(projectId)
+        } ?: return result.copy(updatedZones = emptyList(), addedPhotos = emptyList())
+
+        enqueueProjectUpsert(updatedProject)
+        if (result.updatedZones.isNotEmpty()) {
+            val zones = result.updatedZones
+            enqueueCloud(projectId, "zonas escaneadas") { it.upsertZones(ownerId, projectId, zones) }
         }
-        return result to cloudResult
+        return result
     }
 
     /**
-     * Deletes a defective/blurry photo, cleans its local texture files, regenerates only the
-     * affected zone (or removes it if empty), and syncs updated topology to Firestore.
+     * Deletes a photo, its texture files, and regenerates only the affected zone (removing the zone
+     * when it becomes empty).
      */
-    suspend fun deletePhotoAndRegenerateZone(
-        userId: String,
-        photo: ProjectPhotoEntity
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun deletePhotoAndRegenerateZone(photo: ProjectPhotoEntity) = withContext(Dispatchers.IO) {
         dao.deletePhotoById(photo.id)
-        File(photo.texturePath).delete()
-        File(photo.thumbPath).delete()
-        if (photo.floorTexturePath.isNotBlank()) File(photo.floorTexturePath).delete()
-        if (photo.ceilingTexturePath.isNotBlank()) File(photo.ceilingTexturePath).delete()
+        deletePhotoFiles(photo)
 
-        var cloudResult: Result<Unit> = Result.success(Unit)
         val remainingInZone = dao.getPhotosForZone(photo.zoneId)
         if (remainingInZone.isEmpty()) {
             dao.deleteZoneById(photo.zoneId)
-            cloudResult = cloudSync.deleteZone(userId, photo.projectId, photo.zoneId)
+            enqueueCloud(photo.projectId, "borrar zona") { it.deleteZone(ownerId, photo.projectId, photo.zoneId) }
         } else {
-            val zone = dao.getZonesForProject(photo.projectId).firstOrNull { it.id == photo.zoneId }
+            val zone = dao.getZoneById(photo.zoneId)
             if (zone != null) {
-                val (updatedZone, updatedPhotos) = engine.recalculateZoneAfterPhotoRemoval(zone, remainingInZone)
-                saveZoneSafe(updatedZone)
-                dao.upsertPhotos(updatedPhotos)
-                cloudResult = cloudSync.upsertZones(userId, photo.projectId, listOf(updatedZone))
+                val (updatedZone, updatedPhotos) = engine.recalculateZoneAfterPhotoRemoval(zone, remainingInZone, photo)
+                db.withTransaction {
+                    saveZoneSafe(updatedZone)
+                    dao.upsertPhotos(updatedPhotos)
+                }
+                enqueueCloud(photo.projectId, "zona") { it.upsertZones(ownerId, photo.projectId, listOf(updatedZone)) }
             }
         }
-
-        val project = dao.getProjectById(photo.projectId)
-        if (project != null) {
-            val allPhotos = dao.getPhotosForProject(photo.projectId)
-            val allZones = dao.getZonesForProject(photo.projectId)
-            val updatedProject = project.copy(
-                photoCount = allPhotos.size,
-                zoneCount = allZones.size,
-                updatedAt = System.currentTimeMillis()
-            )
-            dao.updateProject(updatedProject)
-            val projRes = cloudSync.upsertProject(userId, updatedProject)
-            if (cloudResult.isSuccess) cloudResult = projRes
-        }
-        cloudResult
+        refreshProjectCounters(photo.projectId)?.let { enqueueProjectUpsert(it) }
     }
+
+    private fun deletePhotoFiles(p: ProjectPhotoEntity) {
+        File(p.texturePath).delete()
+        File(p.thumbPath).delete()
+        if (p.floorTexturePath.isNotBlank()) File(p.floorTexturePath).delete()
+        if (p.ceilingTexturePath.isNotBlank()) File(p.ceilingTexturePath).delete()
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Import / export
+    // ---------------------------------------------------------------------------------------------
 
     suspend fun exportJson(projectId: String, targetUri: Uri) {
         val project = dao.getProjectById(projectId) ?: throw IllegalStateException("Proyecto no encontrado.")
@@ -475,92 +567,77 @@ class ScanRepository(
         backupExporter.exportProjectGlb(targetUri, project, zones)
     }
 
-    suspend fun importJson(userId: String, sourceUri: Uri): Pair<ScanProjectEntity, Result<Unit>> {
+    suspend fun importJson(sourceUri: Uri): ScanProjectEntity {
         val bundle = backupExporter.importProjectJson(sourceUri)
-        val existing = dao.getProjectById(bundle.project.id)
-        if (existing != null) {
-            dao.updateProject(bundle.project)
-        } else {
-            dao.upsertProject(bundle.project)
+        val project = bundle.project.copy(ownerId = ownerId)
+        withContext(Dispatchers.IO) {
+            db.withTransaction {
+                dao.upsertProject(project)
+                if (bundle.zones.isNotEmpty()) dao.upsertZones(bundle.zones)
+                if (bundle.photos.isNotEmpty()) dao.upsertPhotos(bundle.photos)
+                if (bundle.notes.isNotEmpty()) dao.upsertNotes(bundle.notes)
+            }
         }
-        if (bundle.zones.isNotEmpty()) saveZonesSafe(bundle.zones)
-        if (bundle.photos.isNotEmpty()) dao.upsertPhotos(bundle.photos)
-        if (bundle.notes.isNotEmpty()) dao.upsertNotes(bundle.notes)
-
-        var cloudResult = cloudSync.upsertProject(userId, bundle.project)
-        if (cloudResult.isSuccess && bundle.zones.isNotEmpty()) {
-            cloudResult = cloudSync.upsertZones(userId, bundle.project.id, bundle.zones)
-        }
-        if (cloudResult.isSuccess && bundle.notes.isNotEmpty()) {
-            cloudResult = cloudSync.upsertNotes(userId, bundle.project.id, bundle.notes)
-        }
-        return bundle.project to cloudResult
+        enqueueProjectUpsert(project)
+        if (bundle.zones.isNotEmpty()) enqueueCloud(project.id, "zonas") { it.upsertZones(ownerId, project.id, bundle.zones) }
+        if (bundle.notes.isNotEmpty()) enqueueCloud(project.id, "notas") { it.upsertNotes(ownerId, project.id, bundle.notes) }
+        return project
     }
 
+    // ---------------------------------------------------------------------------------------------
+    // Room helpers and cloud merges
+    // ---------------------------------------------------------------------------------------------
+
     private suspend fun saveZoneSafe(zone: SpatialZoneEntity) {
-        if (dao.getZoneById(zone.id) != null) {
-            dao.updateZone(zone)
-        } else {
-            dao.upsertZone(zone)
-        }
+        // UPDATE keeps child photos; REPLACE would cascade-delete them
+        if (dao.getZoneById(zone.id) != null) dao.updateZone(zone) else dao.upsertZone(zone)
     }
 
     private suspend fun saveZonesSafe(zones: List<SpatialZoneEntity>) {
-        for (z in zones) {
-            saveZoneSafe(z)
-        }
+        for (z in zones) saveZoneSafe(z)
     }
 
-    private suspend fun mergeCloudProjectIntoRoom(cloud: CloudScanProject): ScanProjectEntity {
+    private suspend fun mergeCloudProjectIntoRoom(cloud: CloudScanProject) {
         val existing = dao.getProjectById(cloud.id)
+        if (existing != null && existing.ownerId.isNotBlank() && existing.ownerId != ownerId) return
         val createdMs = cloud.createdAt?.toDate()?.time ?: existing?.createdAt ?: System.currentTimeMillis()
         val updatedMs = cloud.updatedAt?.toDate()?.time ?: existing?.updatedAt ?: System.currentTimeMillis()
 
-        val merged = if (existing != null) {
-            existing.copy(
+        if (existing != null) {
+            val merged = existing.copy(
                 name = cloud.name.ifBlank { existing.name },
                 updatedAt = maxOf(existing.updatedAt, updatedMs),
-                photoCount = cloud.photoCount.toInt(),
-                zoneCount = cloud.zoneCount.toInt(),
-                vertexCount = cloud.vertexCount.toInt(),
-                triangleCount = cloud.triangleCount.toInt(),
-                originalTriangleCount = cloud.originalTriangleCount.toInt(),
                 decimationPercent = cloud.decimationPercent.toInt().coerceIn(15, 100),
                 renderMode = cloud.renderMode.ifBlank { existing.renderMode },
                 showGrid = cloud.showGrid,
-                cameraStateJson = cloud.cameraStateJson.ifBlank { existing.cameraStateJson }
+                cameraStateJson = cloud.cameraStateJson.ifBlank { existing.cameraStateJson },
+                ownerId = ownerId,
             )
+            if (merged != existing) dao.updateProject(merged)
         } else {
-            ScanProjectEntity(
-                id = cloud.id,
-                name = cloud.name.ifBlank { "Proyecto 3D" },
-                createdAt = createdMs,
-                updatedAt = updatedMs,
-                thumbnailPath = null,
-                photoCount = cloud.photoCount.toInt(),
-                zoneCount = cloud.zoneCount.toInt(),
-                vertexCount = cloud.vertexCount.toInt(),
-                triangleCount = cloud.triangleCount.toInt(),
-                originalTriangleCount = cloud.originalTriangleCount.toInt(),
-                decimationPercent = cloud.decimationPercent.toInt().coerceIn(15, 100),
-                renderMode = cloud.renderMode.ifBlank { "TEXTURED" },
-                showGrid = cloud.showGrid,
-                cameraStateJson = cloud.cameraStateJson
+            dao.upsertProject(
+                ScanProjectEntity(
+                    id = cloud.id,
+                    name = cloud.name.ifBlank { "Proyecto 3D" },
+                    createdAt = createdMs,
+                    updatedAt = updatedMs,
+                    thumbnailPath = null,
+                    photoCount = 0,
+                    zoneCount = cloud.zoneCount.toInt(),
+                    vertexCount = cloud.vertexCount.toInt(),
+                    triangleCount = cloud.triangleCount.toInt(),
+                    originalTriangleCount = cloud.originalTriangleCount.toInt(),
+                    decimationPercent = cloud.decimationPercent.toInt().coerceIn(15, 100),
+                    renderMode = cloud.renderMode.ifBlank { "TEXTURED" },
+                    showGrid = cloud.showGrid,
+                    cameraStateJson = cloud.cameraStateJson,
+                    ownerId = ownerId,
+                )
             )
         }
-
-        if (existing != null) {
-            dao.updateProject(merged)
-        } else {
-            dao.upsertProject(merged)
-        }
-        return merged
     }
 
-    private suspend fun mergeCloudZoneIntoRoom(
-        projectId: String,
-        cloud: CloudSpatialZone
-    ): SpatialZoneEntity {
+    private suspend fun mergeCloudZoneIntoRoom(projectId: String, cloud: CloudSpatialZone) {
         val existing = dao.getZoneById(cloud.id)
         val merged = SpatialZoneEntity(
             id = cloud.id,
@@ -586,14 +663,10 @@ class ScanRepository(
             elementsJson = existing?.elementsJson ?: "[]",
             orderIndex = cloud.orderIndex.toInt()
         )
-        saveZoneSafe(merged)
-        return merged
+        if (merged != existing) saveZoneSafe(merged)
     }
 
-    private suspend fun mergeCloudNoteIntoRoom(
-        projectId: String,
-        cloud: CloudSpatialNote
-    ): SpatialNoteEntity {
+    private suspend fun mergeCloudNoteIntoRoom(projectId: String, cloud: CloudSpatialNote) {
         val existing = dao.getNoteById(cloud.id)
         val createdMs = cloud.createdAt?.toDate()?.time ?: existing?.createdAt ?: System.currentTimeMillis()
         val updatedMs = cloud.updatedAt?.toDate()?.time ?: existing?.updatedAt ?: System.currentTimeMillis()
@@ -611,11 +684,6 @@ class ScanRepository(
             createdAt = createdMs,
             updatedAt = maxOf(existing?.updatedAt ?: 0L, updatedMs)
         )
-        if (existing != null) {
-            dao.updateNote(merged)
-        } else {
-            dao.upsertNote(merged)
-        }
-        return merged
+        if (existing == null) dao.upsertNote(merged) else if (merged != existing) dao.updateNote(merged)
     }
 }

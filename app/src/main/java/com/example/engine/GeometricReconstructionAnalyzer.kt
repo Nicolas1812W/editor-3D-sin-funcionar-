@@ -1,16 +1,13 @@
 package com.example.engine
 
-import android.graphics.Bitmap
-import android.graphics.Color
 import com.example.data.db.SpatialZoneEntity
+import com.example.engine.core.PixelMath
+import com.example.engine.core.RgbImage
+import com.example.engine.core.VisualDescriptor
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
 import kotlin.math.abs
-import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -38,6 +35,8 @@ data class ReconstructedElement(
     val vHeight: Float = 0.72f,
     val colorHex: String = "#52525B",
 ) {
+    val isOpening: Boolean get() = kind == "DOOR" || kind == "WINDOW"
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("kind", kind)
@@ -77,6 +76,27 @@ data class ReconstructedElement(
     }
 }
 
+/**
+ * Local visual descriptor of one photo. [featureVector] is a [VisualDescriptor] (version 2).
+ */
+data class LocalVisualFeatures(
+    val sharpnessScore: Float,
+    val edgeDensity: Float,
+    val cornerDensity: Float,
+    val dominantHue: Float,
+    val vanishingX: Float,
+    val vanishingY: Float,
+    val vanishingStrength: Float,
+    val leftEdgeEnergy: Float,
+    val rightEdgeEnergy: Float,
+    val topLuminance: Float,
+    val bottomLuminance: Float,
+    val verticalLineRatio: Float,
+    val inferredSide: String,
+    val inferredZoneType: String,
+    val featureVector: FloatArray,
+)
+
 data class GeometricPhotoAnalysis(
     val features: LocalVisualFeatures,
     val horizonY: Float,
@@ -96,6 +116,9 @@ data class GeometricPhotoAnalysis(
     val floorMaterialHint: String,
     val wallMaterialHint: String,
     val ceilingMaterialHint: String,
+    val estimatedHeightMeters: Float = 2.8f,
+    val ceilingSeamFound: Boolean = false,
+    val floorSeamFound: Boolean = false,
 )
 
 data class SalientObjectCandidate(
@@ -108,74 +131,97 @@ data class SalientObjectCandidate(
     val prominence: Float,
 )
 
+/** Integer pixel rectangle that is always non-empty and inside the source image. */
+data class PixelRect(val x: Int, val y: Int, val w: Int, val h: Int)
+
+/** Where to cut the wall band, floor tile and ceiling tile out of one photo. */
+data class TextureCropPlan(val wall: PixelRect, val floor: PixelRect, val ceiling: PixelRect)
+
 /**
- * Fast 100% on-device geometric photogrammetry analyzer:
- * 1. Architectural seam & horizon detector (ceiling-wall seam, floor-wall seam, vanishing lines).
- * 2. Rectified surface texture slicer (clean cropped wall band, floor tile, ceiling tile).
- * 3. Monocular 16x16 depth relief field extractor (edge + ambient occlusion + perspective cues).
- * 4. Structural opening (doorway/window) & volumetric 3D interior object detector.
- * 5. Collision-free 2D XZ floorplan layout solver (zero overlapping rooms when rotating 360 deg).
+ * 100% on-device geometric analyzer. Works on a plain [RgbImage] so the exact same code runs on the
+ * phone and in JVM unit tests:
+ * 1. Ceiling-wall and floor-wall seam detection (edge energy + color contrast between bands).
+ * 2. Vanishing point voting from oblique line segments (corridor / room cues and horizon).
+ * 3. Monocular 16x16 depth relief field over the wall band.
+ * 4. Doorway, window and foreground object detection.
+ * 5. Appearance descriptor used for room segmentation ([VisualDescriptor]).
+ * Plus pure-geometry helpers for element merging and a collision-free floor-plan solver.
  */
 object GeometricReconstructionAnalyzer {
 
+    const val ANALYSIS_MAX_DIM = 192
+    const val MIN_ANALYSIS_DIM = 16
+    const val BLUR_SHARPNESS_THRESHOLD = 14.0f
+
     private const val GRID_SIZE = 16
-    private const val WALL_CLEARANCE_METERS = 0.42f // Double 0.18m walls + clean visual separation
+    private const val WALL_CLEARANCE_METERS = 0.42f // Two 0.18 m walls + visual separation
+    private val WALL_SIDES = listOf("FRONTAL", "DERECHA", "TRASERA", "IZQUIERDA")
 
-    fun analyzePhoto(bitmap: Bitmap): GeometricPhotoAnalysis {
-        val w = bitmap.width
-        val h = bitmap.height
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+    /**
+     * Analyzes one photo. The image is internally reduced so that its longest side is at most
+     * [ANALYSIS_MAX_DIM]; callers may pass the full working image.
+     */
+    fun analyzePhoto(source: RgbImage): GeometricPhotoAnalysis {
+        val img = prepareAnalysisImage(source)
+        val w = img.width
+        val h = img.height
+        val n = w * h
+        val pixels = img.pixels
 
-        val luma = FloatArray(w * h)
-        val sat = FloatArray(w * h)
+        val luma = FloatArray(n)
+        val hue = FloatArray(n)
+        val sat = FloatArray(n)
+        val value = FloatArray(n)
         val hsv = FloatArray(3)
         val hueBins = FloatArray(16)
-        val spatialGrid = FloatArray(9)
-        val spatialCounts = IntArray(9)
 
-        val rowHorizEnergy = FloatArray(h)
-        val colVertEnergy = FloatArray(w)
-        val gradMag = FloatArray(w * h)
-
-        var topLumaSum = 0f; var topCount = 0
-        var bottomLumaSum = 0f; var bottomCount = 0
+        var topLumaSum = 0f
+        var topCount = 0
+        var bottomLumaSum = 0f
+        var bottomCount = 0
         var globalLumaSum = 0f
 
         for (y in 0 until h) {
-            val gy = (y * 3) / h
             for (x in 0 until w) {
                 val idx = y * w + x
                 val px = pixels[idx]
-                val r = Color.red(px)
-                val g = Color.green(px)
-                val b = Color.blue(px)
+                val r = PixelMath.red(px)
+                val g = PixelMath.green(px)
+                val b = PixelMath.blue(px)
                 val lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
                 luma[idx] = lum
                 globalLumaSum += lum
-
-                Color.RGBToHSV(r, g, b, hsv)
+                PixelMath.rgbToHsv(r, g, b, hsv)
+                hue[idx] = hsv[0]
                 sat[idx] = hsv[1]
-                val bin = ((hsv[0] / 360f) * 16f).toInt().coerceIn(0, 15)
-                hueBins[bin] += (0.25f + hsv[1] * 0.75f)
-
-                val gx = (x * 3) / w
-                val cell = gy * 3 + gx
-                spatialGrid[cell] += lum
-                spatialCounts[cell]++
-
-                if (y < h / 4) { topLumaSum += lum; topCount++ }
-                else if (y > (h * 3) / 4) { bottomLumaSum += lum; bottomCount++ }
+                value[idx] = hsv[2]
+                if (hsv[1] > 0.12f) {
+                    val bin = ((hsv[0] / 360f) * 16f).toInt().coerceIn(0, 15)
+                    hueBins[bin] += hsv[1]
+                }
+                if (y < h / 4) {
+                    topLumaSum += lum; topCount++
+                } else if (y >= (h * 3) / 4) {
+                    bottomLumaSum += lum; bottomCount++
+                }
             }
         }
-        val meanLuma = globalLumaSum / max(1, w * h)
+        val meanLuma = globalLumaSum / max(1, n)
 
-        // Sobel gradients, Laplacian sharpness, structural corners, vanishing lines, and seam projections
-        var lapSum = 0.0; var lapSqSum = 0.0; var lapCount = 0
-        var edgeCount = 0; var cornerCount = 0
-        var verticalEdges = 0f; var horizontalEdges = 0f
-        var leftEdgeEnergy = 0f; var rightEdgeEnergy = 0f
-        var vanishingXWeighted = 0f; var vanishingYWeighted = 0f; var vanishingWeightSum = 0.0001f
+        // Sobel gradients and Laplacian sharpness
+        val gxArr = FloatArray(n)
+        val gyArr = FloatArray(n)
+        val gradMag = FloatArray(n)
+        val rowHorizEnergy = FloatArray(h)
+        var lapSum = 0.0
+        var lapSqSum = 0.0
+        var lapCount = 0
+        var edgeCount = 0
+        var cornerCount = 0
+        var verticalEdges = 0f
+        var horizontalEdges = 0f
+        var leftEdgeEnergy = 0f
+        var rightEdgeEnergy = 0f
 
         for (y in 1 until h - 1) {
             for (x in 1 until w - 1) {
@@ -191,13 +237,13 @@ object GeometricReconstructionAnalyzer {
                     luma[idx + w - 1] + luma[idx + w + 1]
                 val gy = -luma[idx - w - 1] - 2f * luma[idx - w] - luma[idx - w + 1] +
                     luma[idx + w - 1] + 2f * luma[idx + w] + luma[idx + w + 1]
-                val mag = hypot(gx, gy)
+                val mag = sqrt(gx * gx + gy * gy)
+                gxArr[idx] = gx
+                gyArr[idx] = gy
                 gradMag[idx] = mag
-
                 val absGx = abs(gx)
                 val absGy = abs(gy)
                 rowHorizEnergy[y] += absGy
-                colVertEnergy[x] += absGx
 
                 if (mag > 0.20f) {
                     edgeCount++
@@ -205,20 +251,10 @@ object GeometricReconstructionAnalyzer {
                     horizontalEdges += absGy
                     if (x < w / 2) leftEdgeEnergy += mag else rightEdgeEnergy += mag
                     if (absGx > 0.23f && absGy > 0.23f) cornerCount++
-
-                    val angle = abs(atan2(gy.toDouble(), gx.toDouble())).toFloat()
-                    if (angle in 0.24f..1.32f || angle in 1.82f..2.88f) {
-                        val nx = x.toFloat() / w
-                        val ny = y.toFloat() / h
-                        val vx = 0.5f + (0.5f - nx) * 0.45f
-                        val vy = 0.5f + (0.5f - ny) * 0.35f
-                        vanishingXWeighted += vx * mag
-                        vanishingYWeighted += vy * mag
-                        vanishingWeightSum += mag
-                    }
                 }
             }
         }
+        for (y in 0 until h) rowHorizEnergy[y] /= max(1, w - 2)
 
         val meanLap = lapSum / max(1, lapCount)
         val lapVariance = (lapSqSum / max(1, lapCount)) - (meanLap * meanLap)
@@ -227,135 +263,105 @@ object GeometricReconstructionAnalyzer {
         val totalInner = max(1, (w - 2) * (h - 2)).toFloat()
         val edgeDensity = (edgeCount / totalInner).coerceIn(0f, 1f)
         val cornerDensity = (cornerCount / totalInner * 4f).coerceIn(0f, 1f)
-        val verticalRatio = verticalEdges / max(0.001f, verticalEdges + horizontalEdges)
+        val verticalRatio = if (verticalEdges + horizontalEdges < 0.5f) 0.5f
+        else verticalEdges / (verticalEdges + horizontalEdges)
 
-        val vanishingX = (vanishingXWeighted / vanishingWeightSum).coerceIn(0.15f, 0.85f)
-        val vanishingY = (vanishingYWeighted / vanishingWeightSum).coerceIn(0.22f, 0.78f)
-        val horizonY = vanishingY.coerceIn(0.36f, 0.64f)
+        // 1. Vanishing point voting
+        val vp = estimateVanishingPoint(gxArr, gyArr, gradMag, w, h)
 
-        // 1. Detect ceiling-wall seam (top 12%..36%) and floor-wall baseboard seam (bottom 62%..86%)
-        var bestCeilRow = (h * 0.20f).toInt()
-        var bestCeilScore = -1f
-        for (y in (h * 0.12f).toInt()..(h * 0.36f).toInt()) {
-            val score = rowHorizEnergy[y] + rowHorizEnergy[max(0, y - 1)] * 0.5f + rowHorizEnergy[min(h - 1, y + 1)] * 0.5f
-            if (score > bestCeilScore) {
-                bestCeilScore = score
-                bestCeilRow = y
-            }
-        }
-        var bestFloorRow = (h * 0.74f).toInt()
-        var bestFloorScore = -1f
-        for (y in (h * 0.62f).toInt()..(h * 0.86f).toInt()) {
-            val score = rowHorizEnergy[y] + rowHorizEnergy[max(0, y - 1)] * 0.5f + rowHorizEnergy[min(h - 1, y + 1)] * 0.5f
-            if (score > bestFloorScore) {
-                bestFloorScore = score
-                bestFloorRow = y
-            }
-        }
-        val ceilSplitY = (bestCeilRow.toFloat() / h).coerceIn(0.12f, 0.34f)
-        val floorSplitY = (bestFloorRow.toFloat() / h).coerceIn(0.64f, 0.86f)
+        // 2. Ceiling/wall and floor/wall seams
+        val rowColor = computeRowMeanColors(pixels, w, h)
+        val ceilSeam = findSeam(rowHorizEnergy, rowColor, h, 0.08f, 0.40f)
+        val floorSeam = findSeam(rowHorizEnergy, rowColor, h, 0.56f, 0.92f)
+        val ceilSplitY = if (ceilSeam.found) ceilSeam.row.toFloat() / h else 0.22f
+        val floorSplitY = if (floorSeam.found) floorSeam.row.toFloat() / h else 0.76f
+        val ceilSplit = ceilSplitY.coerceIn(0.08f, 0.40f)
+        val floorSplit = floorSplitY.coerceIn(max(0.56f, ceilSplit + 0.2f), 0.92f)
 
-        // Sample average RGB hex per architectural band (ceiling, wall, floor)
-        val ceilRgb = sampleBandAverageRgb(pixels, w, h, 0.02f, ceilSplitY, 0.12f, 0.88f)
-        val wallRgb = sampleBandAverageRgb(pixels, w, h, ceilSplitY, floorSplitY, 0.10f, 0.90f)
-        val floorRgb = sampleBandAverageRgb(pixels, w, h, floorSplitY, 0.98f, 0.15f, 0.85f)
+        val horizonY = if (vp.strength > 0.18f) vp.y.coerceIn(0.30f, 0.70f) else ((ceilSplit + floorSplit) * 0.5f).coerceIn(0.36f, 0.64f)
 
-        val wallColorHex = rgbToHex(wallRgb[0], wallRgb[1], wallRgb[2])
-        val floorColorHex = rgbToHex(floorRgb[0], floorRgb[1], floorRgb[2])
-        val ceilColorHex = rgbToHex(ceilRgb[0], ceilRgb[1], ceilRgb[2])
+        // 3. Robust surface colors
+        val ceilRgb = robustBandAverageRgb(pixels, w, h, 0.02f, ceilSplit, 0.12f, 0.88f)
+        val wallRgb = robustBandAverageRgb(pixels, w, h, ceilSplit, floorSplit, 0.10f, 0.90f)
+        val floorRgb = robustBandAverageRgb(pixels, w, h, floorSplit, 0.98f, 0.15f, 0.85f)
 
-        // 2. Compute monocular 16x16 depth relief grid over the wall band [ceilSplitY .. floorSplitY]
+        // 4. Depth relief grid over the wall band
         val depthGrid = computeMonocularDepthGrid(
             luma = luma,
             gradMag = gradMag,
             sat = sat,
             w = w,
             h = h,
-            yStartNorm = ceilSplitY,
-            yEndNorm = floorSplitY,
+            yStartNorm = ceilSplit,
+            yEndNorm = floorSplit,
             meanWallLuma = (0.299f * wallRgb[0] + 0.587f * wallRgb[1] + 0.114f * wallRgb[2]) / 255f
         )
 
-        // 3. Detect structural doorways, windows, and salient foreground 3D volumetric objects
-        val (hasDoorway, doorwayU, doorwayWidthU) = detectDoorway(
-            luma = luma,
-            gradMag = gradMag,
-            w = w,
-            h = h,
-            ceilSplitY = ceilSplitY,
-            floorSplitY = floorSplitY,
-            meanLuma = meanLuma
-        )
-        val (hasWindow, windowU, windowWidthU) = detectWindow(
-            luma = luma,
-            sat = sat,
-            w = w,
-            h = h,
-            ceilSplitY = ceilSplitY,
-            floorSplitY = floorSplitY,
-            meanLuma = meanLuma
-        )
+        // 5. Openings and objects
+        val door = detectDoorway(luma, gradMag, w, h, ceilSplit, floorSplit, meanLuma)
+        val window = detectWindow(luma, sat, w, h, ceilSplit, floorSplit, meanLuma)
         val salientObjects = detectForegroundObjects(
             pixels = pixels,
-            luma = luma,
             gradMag = gradMag,
             w = w,
             h = h,
-            ceilSplitY = ceilSplitY,
-            floorSplitY = floorSplitY,
+            ceilSplitY = ceilSplit,
+            floorSplitY = floorSplit,
             wallRgb = wallRgb,
-            doorwayU = if (hasDoorway) doorwayU else -1f,
-            windowU = if (hasWindow) windowU else -1f
+            doorwayU = if (door.found) door.u else -1f,
+            windowU = if (window.found) window.u else -1f
         )
 
-        // Build 25-dim L2-normalized visual continuity vector
-        val vec = FloatArray(25)
-        var hueMaxVal = -1f
+        // 6. Appearance descriptor
+        val descriptor = VisualDescriptor.compute(
+            width = w,
+            height = h,
+            hue = hue,
+            sat = sat,
+            value = value,
+            luma = luma,
+            gx = gxArr,
+            gy = gyArr,
+            mag = gradMag,
+            wallRgb = wallRgb,
+            floorRgb = floorRgb
+        )
+
         var dominantBin = 0
-        for (i in 0 until 16) {
-            vec[i] = hueBins[i] / max(1f, (w * h).toFloat())
-            if (hueBins[i] > hueMaxVal) {
-                hueMaxVal = hueBins[i]
-                dominantBin = i
-            }
-        }
-        for (i in 0 until 9) {
-            vec[16 + i] = spatialGrid[i] / max(1, spatialCounts[i])
-        }
-        var sumSq = 0f
-        for (v in vec) sumSq += v * v
-        val norm = sqrt(sumSq)
-        if (norm > 1e-6f) {
-            for (i in vec.indices) vec[i] /= norm
-        }
+        for (i in 1 until 16) if (hueBins[i] > hueBins[dominantBin]) dominantBin = i
 
         val topLum = topLumaSum / max(1, topCount)
         val botLum = bottomLumaSum / max(1, bottomCount)
-        val lrTotal = max(0.001f, leftEdgeEnergy + rightEdgeEnergy)
-        val lrBias = (leftEdgeEnergy - rightEdgeEnergy) / lrTotal
+        val seamsFound = ceilSeam.found || floorSeam.found
 
-        val inferredSide = when {
-            topLum > 0.80f && verticalRatio < 0.36f -> "TECHO"
-            botLum < 0.30f && verticalRatio < 0.36f -> "SUELO"
-            lrBias > 0.14f -> "IZQUIERDA"
-            lrBias < -0.14f -> "DERECHA"
-            else -> "FRONTAL"
-        }
+        val inferredSide = inferSurfaceSide(
+            seamsFound = seamsFound,
+            edgeDensity = edgeDensity,
+            verticalRatio = verticalRatio,
+            vp = vp,
+            meanLuma = meanLuma,
+            meanSat = average(sat)
+        )
 
+        val skyLike = isSkyLike(pixels, gradMag, w, h, meanLuma)
         val inferredZoneType = when {
-            abs(vanishingX - 0.5f) < 0.12f && verticalRatio > 0.54f && edgeDensity > 0.15f -> "PASILLO"
-            cornerDensity > 0.28f && verticalRatio > 0.50f -> "BIFURCACION"
-            topLum > 0.82f && edgeDensity > 0.24f -> "EXTERIOR"
+            skyLike -> "EXTERIOR"
+            vp.strength > 0.30f && abs(vp.x - 0.5f) < 0.16f && vp.leftShare in 0.25f..0.75f &&
+                (floorSplit - ceilSplit) < 0.62f -> "PASILLO"
             else -> "HABITACION"
         }
+
+        val wallSpan = (floorSplit - ceilSplit).coerceIn(0.32f, 0.80f)
+        val estimatedHeight = (2.55f + wallSpan * 0.95f).coerceIn(2.5f, 3.4f)
 
         val features = LocalVisualFeatures(
             sharpnessScore = sharpness,
             edgeDensity = edgeDensity,
             cornerDensity = cornerDensity,
             dominantHue = dominantBin * 22.5f,
-            vanishingX = vanishingX,
-            vanishingY = vanishingY,
+            vanishingX = vp.x.coerceIn(0f, 1f),
+            vanishingY = vp.y.coerceIn(0f, 1f),
+            vanishingStrength = vp.strength,
             leftEdgeEnergy = leftEdgeEnergy,
             rightEdgeEnergy = rightEdgeEnergy,
             topLuminance = topLum,
@@ -363,91 +369,102 @@ object GeometricReconstructionAnalyzer {
             verticalLineRatio = verticalRatio,
             inferredSide = inferredSide,
             inferredZoneType = inferredZoneType,
-            featureVector = vec
+            featureVector = descriptor
         )
 
         return GeometricPhotoAnalysis(
             features = features,
             horizonY = horizonY,
-            ceilSplitY = ceilSplitY,
-            floorSplitY = floorSplitY,
+            ceilSplitY = ceilSplit,
+            floorSplitY = floorSplit,
             depthGrid = depthGrid,
-            hasDoorway = hasDoorway,
-            hasWindow = hasWindow,
-            doorwayU = doorwayU,
-            doorwayWidthU = doorwayWidthU,
-            windowU = windowU,
-            windowWidthU = windowWidthU,
+            hasDoorway = door.found,
+            hasWindow = window.found,
+            doorwayU = door.u,
+            doorwayWidthU = door.width,
+            windowU = window.u,
+            windowWidthU = window.width,
             foregroundSalience = salientObjects,
-            wallColorHex = wallColorHex,
-            floorColorHex = floorColorHex,
-            ceilingColorHex = ceilColorHex,
+            wallColorHex = PixelMath.hex(wallRgb[0], wallRgb[1], wallRgb[2]),
+            floorColorHex = PixelMath.hex(floorRgb[0], floorRgb[1], floorRgb[2]),
+            ceilingColorHex = PixelMath.hex(ceilRgb[0], ceilRgb[1], ceilRgb[2]),
             floorMaterialHint = describeMaterialFromRgb("Suelo", floorRgb),
             wallMaterialHint = describeMaterialFromRgb("Muro", wallRgb),
-            ceilingMaterialHint = describeMaterialFromRgb("Techo", ceilRgb)
+            ceilingMaterialHint = describeMaterialFromRgb("Techo", ceilRgb),
+            estimatedHeightMeters = estimatedHeight,
+            ceilingSeamFound = ceilSeam.found,
+            floorSeamFound = floorSeam.found,
         )
     }
 
+    private fun prepareAnalysisImage(source: RgbImage): RgbImage {
+        val fitted = RgbImage.fitWithin(source, ANALYSIS_MAX_DIM)
+        if (fitted.width >= MIN_ANALYSIS_DIM && fitted.height >= MIN_ANALYSIS_DIM) return fitted
+        // Extremely thin images (panorama strips): stretch the short side so all detectors have room.
+        return source.resized(max(MIN_ANALYSIS_DIM, fitted.width), max(MIN_ANALYSIS_DIM, fitted.height))
+    }
+
     /**
-     * Crops and saves clean rectified surface textures from a single architectural photograph:
-     * - Wall texture: clean cropped wall band [ceilSplitY..floorSplitY] (no floor/ceiling distortion)
-     * - Floor texture: central floor strip [floorSplitY..0.98] scaled to 256x256
-     * - Ceiling texture: upper ceiling strip [0.02..ceilSplitY] scaled to 256x256
+     * Computes safe crop rectangles for the wall band, floor tile and ceiling tile of one photo.
+     * Never returns an empty or out-of-bounds rectangle, whatever the image size.
      */
-    fun sliceAndSaveRectifiedTextures(
-        src: Bitmap,
+    fun planTextureCrops(
+        width: Int,
+        height: Int,
         ceilSplitY: Float,
         floorSplitY: Float,
-        assignedSide: String,
-        wallOutFile: File,
-        floorOutFile: File,
-        ceilingOutFile: File,
-        wallMaxDim: Int = 512,
-        surfaceMaxDim: Int = 256,
-    ) {
-        val w = src.width
-        val h = src.height
-        if (w < 8 || h < 8) return
-
-        // 1. Rectified wall band (unless photo is explicitly pure floor/ceiling closeup)
-        val wallTop = if (assignedSide == "SUELO" || assignedSide == "TECHO") 0 else (h * ceilSplitY * 0.85f).toInt().coerceIn(0, h / 3)
-        val wallBottom = if (assignedSide == "SUELO" || assignedSide == "TECHO") h else (h * min(0.96f, floorSplitY + 0.04f)).toInt().coerceIn(wallTop + max(8, h / 3), h)
-        val wallInsetX = if (assignedSide == "SUELO" || assignedSide == "TECHO") 0 else (w * 0.05f).toInt().coerceIn(0, w / 8)
-        val wallCropW = (w - wallInsetX * 2).coerceAtLeast(8)
-        val wallCropH = (wallBottom - wallTop).coerceAtLeast(8)
-
-        val wallCrop = Bitmap.createBitmap(src, wallInsetX, wallTop, wallCropW, wallCropH)
-        val wallScaled = scaleBitmapMax(wallCrop, wallMaxDim)
-        FileOutputStream(wallOutFile).use { out ->
-            wallScaled.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        side: String,
+    ): TextureCropPlan {
+        require(width > 0 && height > 0)
+        val ceil = (if (ceilSplitY.isNaN()) 0.22f else ceilSplitY).coerceIn(0.05f, 0.45f)
+        val floor = (if (floorSplitY.isNaN()) 0.76f else floorSplitY).coerceIn(max(0.55f, ceil + 0.1f), 0.95f)
+        val full = PixelRect(0, 0, width, height)
+        return when (side) {
+            "SUELO" -> TextureCropPlan(
+                wall = full,
+                floor = rectFromNorm(width, height, 0.08f, 0.08f, 0.92f, 0.92f),
+                ceiling = rectFromNorm(width, height, 0.14f, 0.02f, 0.86f, ceil)
+            )
+            "TECHO" -> TextureCropPlan(
+                wall = full,
+                floor = rectFromNorm(width, height, 0.16f, floor, 0.84f, 0.98f),
+                ceiling = rectFromNorm(width, height, 0.08f, 0.08f, 0.92f, 0.92f)
+            )
+            else -> TextureCropPlan(
+                wall = rectFromNorm(width, height, 0.05f, min(ceil * 0.85f, 0.33f), 0.95f, min(0.96f, floor + 0.04f)),
+                floor = rectFromNorm(width, height, 0.16f, floor, 0.84f, 0.98f),
+                ceiling = rectFromNorm(width, height, 0.14f, 0.02f, 0.86f, ceil)
+            )
         }
-        if (wallScaled !== wallCrop) wallScaled.recycle()
-        wallCrop.recycle()
+    }
 
-        // 2. Floor texture sample from bottom band
-        val floorTop = (h * floorSplitY).toInt().coerceIn(h / 2, h - 8)
-        val floorH = (h - floorTop).coerceAtLeast(8)
-        val floorX = (w * 0.16f).toInt().coerceIn(0, w / 3)
-        val floorW = (w - floorX * 2).coerceAtLeast(8)
-        val floorCrop = Bitmap.createBitmap(src, floorX, floorTop, floorW, floorH)
-        val floorScaled = Bitmap.createScaledBitmap(floorCrop, surfaceMaxDim, surfaceMaxDim, true)
-        FileOutputStream(floorOutFile).use { out ->
-            floorScaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
-        }
-        floorScaled.recycle()
-        floorCrop.recycle()
+    private fun rectFromNorm(w: Int, h: Int, x0n: Float, y0n: Float, x1n: Float, y1n: Float): PixelRect {
+        val x0 = (x0n * w).toInt().coerceIn(0, w - 1)
+        val y0 = (y0n * h).toInt().coerceIn(0, h - 1)
+        val x1 = (x1n * w).roundToInt().coerceIn(x0 + 1, w)
+        val y1 = (y1n * h).roundToInt().coerceIn(y0 + 1, h)
+        return PixelRect(x0, y0, x1 - x0, y1 - y0)
+    }
 
-        // 3. Ceiling texture sample from upper band
-        val ceilH = (h * ceilSplitY).toInt().coerceIn(8, h / 2)
-        val ceilX = (w * 0.14f).toInt().coerceIn(0, w / 3)
-        val ceilW = (w - ceilX * 2).coerceAtLeast(8)
-        val ceilCrop = Bitmap.createBitmap(src, ceilX, 0, ceilW, ceilH)
-        val ceilScaled = Bitmap.createScaledBitmap(ceilCrop, surfaceMaxDim, surfaceMaxDim, true)
-        FileOutputStream(ceilingOutFile).use { out ->
-            ceilScaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+    // ---------------------------------------------------------------------------------------------
+    // Zone element helpers
+    // ---------------------------------------------------------------------------------------------
+
+    fun parseElements(json: String): List<ReconstructedElement> {
+        return try {
+            val arr = JSONArray(json)
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { ReconstructedElement.fromJson(it) }
+            }
+        } catch (_: Exception) {
+            emptyList()
         }
-        ceilScaled.recycle()
-        ceilCrop.recycle()
+    }
+
+    fun serializeElements(elements: List<ReconstructedElement>): String {
+        val arr = JSONArray()
+        for (el in elements) arr.put(el.toJson())
+        return arr.toString()
     }
 
     /**
@@ -458,162 +475,257 @@ object GeometricReconstructionAnalyzer {
         zone: SpatialZoneEntity,
         assignedSide: String,
         analysis: GeometricPhotoAnalysis,
-        photoSeq: Int
+        photoSeq: Int,
+        bayIndex: Int = 0,
+        bayCount: Int = 1,
     ): SpatialZoneEntity {
+        if (assignedSide !in WALL_SIDES) return zone
         val existing = parseElements(zone.elementsJson).toMutableList()
         val hw = zone.width * 0.5f
         val hl = zone.length * 0.5f
         val h = zone.height
+        val wallLen = if (assignedSide == "FRONTAL" || assignedSide == "TRASERA") zone.width else zone.length
 
-        // Helper to ensure no two elements overlap in 2D XZ footprint or on the same wall U slot
+        // A photo covers one bay of the wall: map photo U (0..1) into the bay's span of the wall.
+        val bays = max(1, bayCount)
+        val bay = bayIndex.coerceIn(0, bays - 1)
+        fun photoUToWallU(u: Float): Float = (bay + u.coerceIn(0f, 1f)) / bays
+        val uScale = 1f / bays
+
         fun overlapsExisting(candidate: ReconstructedElement): Boolean {
             for (el in existing) {
-                if ((candidate.kind == "DOOR" || candidate.kind == "WINDOW") &&
-                    (el.kind == "DOOR" || el.kind == "WINDOW") &&
-                    el.wallSide == candidate.wallSide
-                ) {
-                    if (abs(el.uCenter - candidate.uCenter) < (el.uWidth + candidate.uWidth) * 0.55f) {
-                        return true
-                    }
-                } else if (candidate.kind !in setOf("DOOR", "WINDOW") && el.kind !in setOf("DOOR", "WINDOW")) {
+                if (candidate.isOpening && el.isOpening && el.wallSide == candidate.wallSide) {
+                    if (abs(el.uCenter - candidate.uCenter) < (el.uWidth + candidate.uWidth) * 0.55f) return true
+                } else if (!candidate.isOpening && !el.isOpening) {
                     val dx = abs(el.x - candidate.x)
                     val dz = abs(el.z - candidate.z)
-                    if (dx < (el.w + candidate.w) * 0.52f && dz < (el.d + candidate.d) * 0.52f) {
-                        return true
+                    if (dx < (el.w + candidate.w) * 0.52f && dz < (el.d + candidate.d) * 0.52f) return true
+                } else if (candidate.isOpening != el.isOpening && el.wallSide == candidate.wallSide) {
+                    // Keep furniture from blocking doors on the same wall
+                    val opening = if (candidate.isOpening) candidate else el
+                    val obj = if (candidate.isOpening) el else candidate
+                    if (opening.kind == "DOOR") {
+                        val objU = objectWallU(obj, zone)
+                        if (abs(objU - opening.uCenter) < opening.uWidth * 0.5f + 0.06f) return true
                     }
                 }
             }
             return false
         }
 
-        val wallSides = setOf("FRONTAL", "TRASERA", "IZQUIERDA", "DERECHA")
-        if (assignedSide in wallSides) {
-            if (analysis.hasDoorway && existing.count { it.kind == "DOOR" } < 3) {
-                val doorEl = ReconstructedElement(
-                    id = "door_${photoSeq}_${assignedSide}",
-                    kind = "DOOR",
-                    wallSide = assignedSide,
-                    label = "Puerta",
-                    x = 0f, y = 0f, z = 0f,
-                    w = (analysis.doorwayWidthU * if (assignedSide == "FRONTAL" || assignedSide == "TRASERA") zone.width else zone.length).coerceIn(0.85f, 1.35f),
-                    h = min(2.12f, h * 0.78f),
-                    d = 0.22f,
-                    uCenter = analysis.doorwayU.coerceIn(0.22f, 0.78f),
-                    uWidth = analysis.doorwayWidthU.coerceIn(0.16f, 0.34f),
-                    vBottom = 0.0f,
-                    vHeight = min(0.80f, 2.12f / max(2.2f, h)),
-                    colorHex = "#3F3F46"
-                )
-                if (!overlapsExisting(doorEl)) existing.add(doorEl)
+        if (analysis.hasDoorway && existing.count { it.kind == "DOOR" } < 4) {
+            val uWidth = (analysis.doorwayWidthU * uScale).clampSafe(0.9f / wallLen, min(0.45f, 1.3f / wallLen))
+            val doorEl = ReconstructedElement(
+                id = "door_${photoSeq}_${assignedSide}",
+                kind = "DOOR",
+                wallSide = assignedSide,
+                label = "Puerta",
+                x = 0f, y = 0f, z = 0f,
+                w = (uWidth * wallLen).coerceIn(0.8f, 1.35f),
+                h = min(2.1f, h * 0.78f),
+                d = 0.22f,
+                uCenter = photoUToWallU(analysis.doorwayU).coerceIn(0.08f + uWidth / 2f, 0.92f - uWidth / 2f),
+                uWidth = uWidth,
+                vBottom = 0.0f,
+                vHeight = (min(2.1f, h * 0.78f) / h).coerceIn(0.5f, 0.85f),
+                colorHex = "#3F3F46"
+            )
+            if (!overlapsExisting(doorEl)) existing.add(doorEl)
+        }
+
+        if (analysis.hasWindow && existing.count { it.kind == "WINDOW" } < 6) {
+            val uWidth = (analysis.windowWidthU * uScale).clampSafe(0.7f / wallLen, min(0.5f, 2.2f / wallLen))
+            val winEl = ReconstructedElement(
+                id = "win_${photoSeq}_${assignedSide}",
+                kind = "WINDOW",
+                wallSide = assignedSide,
+                label = "Ventana",
+                x = 0f, y = h * 0.36f, z = 0f,
+                w = (uWidth * wallLen).coerceIn(0.7f, 2.2f),
+                h = (h * 0.40f).coerceIn(0.85f, 1.45f),
+                d = 0.20f,
+                uCenter = photoUToWallU(analysis.windowU).coerceIn(0.08f + uWidth / 2f, 0.92f - uWidth / 2f),
+                uWidth = uWidth,
+                vBottom = 0.36f,
+                vHeight = 0.40f,
+                colorHex = "#38BDF8"
+            )
+            if (!overlapsExisting(winEl)) existing.add(winEl)
+        }
+
+        val currentObjects = existing.count { !it.isOpening }
+        var addedObjs = 0
+        for ((idx, cand) in analysis.foregroundSalience.withIndex()) {
+            if (currentObjects + addedObjs >= 8) break
+            val objAlong = (cand.widthNorm * uScale * wallLen * 0.9f).clampSafe(0.45f, min(2.1f, wallLen * 0.42f))
+            val objDepth = when (cand.kind) {
+                "COLUMN" -> objAlong.coerceIn(0.32f, 0.55f)
+                "SHELF" -> 0.42f
+                "COUNTER" -> 0.65f
+                else -> 0.72f
+            }.coerceAtMost(min(zone.width, zone.length) * 0.32f)
+            val objHeight = when (cand.kind) {
+                "COLUMN" -> h * 0.98f
+                "SHELF" -> (h * 0.68f).coerceIn(1.3f, 2.1f)
+                "COUNTER" -> 0.90f
+                else -> (cand.heightNorm * h * 0.65f).coerceIn(0.55f, 1.35f)
             }
-
-            if (analysis.hasWindow && existing.count { it.kind == "WINDOW" } < 4) {
-                val winEl = ReconstructedElement(
-                    id = "win_${photoSeq}_${assignedSide}",
-                    kind = "WINDOW",
-                    wallSide = assignedSide,
-                    label = "Ventana",
-                    x = 0f, y = h * 0.36f, z = 0f,
-                    w = (analysis.windowWidthU * if (assignedSide == "FRONTAL" || assignedSide == "TRASERA") zone.width else zone.length).coerceIn(0.9f, 2.2f),
-                    h = (h * 0.40f).coerceIn(0.85f, 1.45f),
-                    d = 0.20f,
-                    uCenter = analysis.windowU.coerceIn(0.20f, 0.80f),
-                    uWidth = analysis.windowWidthU.coerceIn(0.18f, 0.42f),
-                    vBottom = 0.36f,
-                    vHeight = 0.40f,
-                    colorHex = "#38BDF8"
-                )
-                if (!overlapsExisting(winEl)) existing.add(winEl)
-            }
-
-            // Place up to 6 non-overlapping volumetric interior objects per zone
-            val currentObjects = existing.count { it.kind !in setOf("DOOR", "WINDOW") }
-            var addedObjs = 0
-            for ((idx, cand) in analysis.foregroundSalience.withIndex()) {
-                if (currentObjects + addedObjs >= 6) break
-                val wallLen = if (assignedSide == "FRONTAL" || assignedSide == "TRASERA") zone.width else zone.length
-                val objAlong = (cand.widthNorm * wallLen * 0.78f).coerceIn(0.45f, min(2.1f, wallLen * 0.42f))
-                val objDepth = when (cand.kind) {
-                    "COLUMN" -> objAlong.coerceIn(0.32f, 0.55f)
-                    "SHELF" -> 0.42f
-                    "COUNTER" -> 0.65f
-                    else -> 0.72f
-                }.coerceAtMost(min(zone.width, zone.length) * 0.32f)
-                val objHeight = when (cand.kind) {
-                    "COLUMN" -> h * 0.98f
-                    "SHELF" -> (h * 0.68f).coerceIn(1.3f, 2.1f)
-                    "COUNTER" -> 0.90f
-                    else -> (cand.heightNorm * h * 0.65f).coerceIn(0.55f, 1.35f)
-                }
-
-                // Map normalized uCenter (0..1) along the assigned wall into zone-local XZ flush inside the wall
-                val margin = 0.28f
-                val t = (cand.uCenter.coerceIn(0.18f, 0.82f) - 0.5f)
-                val (lx, lz, bw, bd) = when (assignedSide) {
-                    "FRONTAL" -> Quad4(
-                        (t * (zone.width - objAlong - margin)).coerceIn(-hw + objAlong * 0.5f + 0.14f, hw - objAlong * 0.5f - 0.14f),
-                        -hl + objDepth * 0.5f + 0.10f,
-                        objAlong,
-                        objDepth
-                    )
-                    "TRASERA" -> Quad4(
-                        (-t * (zone.width - objAlong - margin)).coerceIn(-hw + objAlong * 0.5f + 0.14f, hw - objAlong * 0.5f - 0.14f),
-                        hl - objDepth * 0.5f - 0.10f,
-                        objAlong,
-                        objDepth
-                    )
-                    "IZQUIERDA" -> Quad4(
-                        -hw + objDepth * 0.5f + 0.10f,
-                        (-t * (zone.length - objAlong - margin)).coerceIn(-hl + objAlong * 0.5f + 0.14f, hl - objAlong * 0.5f - 0.14f),
-                        objDepth,
-                        objAlong
-                    )
-                    else -> Quad4( // DERECHA
-                        hw - objDepth * 0.5f - 0.10f,
-                        (t * (zone.length - objAlong - margin)).coerceIn(-hl + objAlong * 0.5f + 0.14f, hl - objAlong * 0.5f - 0.14f),
-                        objDepth,
-                        objAlong
-                    )
-                }
-
-                val objEl = ReconstructedElement(
-                    id = "obj_${photoSeq}_${idx}_${assignedSide}",
-                    kind = cand.kind,
-                    wallSide = assignedSide,
-                    label = cand.label,
-                    x = lx,
-                    y = 0.0f,
-                    z = lz,
-                    w = bw,
-                    h = objHeight,
-                    d = bd,
-                    colorHex = cand.colorHex
-                )
-                if (!overlapsExisting(objEl)) {
-                    existing.add(objEl)
-                    addedObjs++
-                }
+            val wallU = photoUToWallU(cand.uCenter)
+            val (lx, lz, bw, bd) = placeAgainstWall(assignedSide, wallU, objAlong, objDepth, hw, hl)
+            val objEl = ReconstructedElement(
+                id = "obj_${photoSeq}_${idx}_${assignedSide}",
+                kind = cand.kind,
+                wallSide = assignedSide,
+                label = cand.label,
+                x = lx,
+                y = 0.0f,
+                z = lz,
+                w = bw,
+                h = objHeight,
+                d = bd,
+                colorHex = cand.colorHex
+            )
+            if (!overlapsExisting(objEl)) {
+                existing.add(objEl)
+                addedObjs++
             }
         }
 
-        val arr = JSONArray()
-        for (el in existing) arr.put(el.toJson())
-        return zone.copy(elementsJson = arr.toString())
+        return zone.copy(elementsJson = serializeElements(existing))
+    }
+
+    /** Adds a connecting doorway on [side] at [uCenter] unless an opening already sits there. */
+    fun addConnectingDoor(zone: SpatialZoneEntity, side: String, uCenter: Float, linkId: String, label: String): SpatialZoneEntity {
+        if (side !in WALL_SIDES) return zone
+        val existing = parseElements(zone.elementsJson).toMutableList()
+        if (existing.any { it.id == linkId }) return zone
+        val wallLen = if (side == "FRONTAL" || side == "TRASERA") zone.width else zone.length
+        val uWidth = (1.0f / max(1f, wallLen)).coerceIn(0.12f, 0.45f)
+        val u = uCenter.coerceIn(0.08f + uWidth / 2f, 0.92f - uWidth / 2f)
+        // Reuse a detected door that is already close to the connection point
+        val nearDoor = existing.indexOfFirst {
+            it.kind == "DOOR" && it.wallSide == side && abs(it.uCenter - u) < (it.uWidth + uWidth) * 0.6f
+        }
+        if (nearDoor >= 0) return zone
+        // Remove furniture that would block the passage
+        existing.removeAll { !it.isOpening && it.wallSide == side && abs(objectWallU(it, zone) - u) < uWidth * 0.5f + 0.08f }
+        existing.removeAll { it.isOpening && it.wallSide == side && abs(it.uCenter - u) < (it.uWidth + uWidth) * 0.55f }
+        val doorH = min(2.1f, zone.height * 0.78f)
+        existing.add(
+            ReconstructedElement(
+                id = linkId,
+                kind = "DOOR",
+                wallSide = side,
+                label = label,
+                x = 0f, y = 0f, z = 0f,
+                w = uWidth * wallLen,
+                h = doorH,
+                d = 0.22f,
+                uCenter = u,
+                uWidth = uWidth,
+                vBottom = 0f,
+                vHeight = (doorH / zone.height).coerceIn(0.5f, 0.85f),
+                colorHex = "#3F3F46"
+            )
+        )
+        return zone.copy(elementsJson = serializeElements(existing))
     }
 
     /**
-     * Iterative 2D XZ AABB Minimum-Translation-Vector (MTV) collision solver.
-     * Guarantees that NO two zones on the same floorLevel ever overlap or clip into each
-     * other's thick walls when rotating 360 degrees around the 3D model.
+     * Keeps furniture flush against its wall when a zone is resized (openings use normalized U and
+     * need no change).
      */
-    fun resolveZoneOverlaps(zones: List<SpatialZoneEntity>): List<SpatialZoneEntity> {
+    fun reanchorElements(json: String, oldWidth: Float, oldLength: Float, newWidth: Float, newLength: Float): String {
+        if (abs(oldWidth - newWidth) < 1e-3f && abs(oldLength - newLength) < 1e-3f) return json
+        val elements = parseElements(json)
+        if (elements.isEmpty()) return json
+        val ohw = max(0.1f, oldWidth * 0.5f)
+        val ohl = max(0.1f, oldLength * 0.5f)
+        val nhw = newWidth * 0.5f
+        val nhl = newLength * 0.5f
+        val moved = elements.map { el ->
+            if (el.isOpening) {
+                el
+            } else {
+                when (el.wallSide) {
+                    "FRONTAL" -> el.copy(x = el.x / ohw * nhw, z = -nhl + (el.z + ohl))
+                    "TRASERA" -> el.copy(x = el.x / ohw * nhw, z = nhl - (ohl - el.z))
+                    "IZQUIERDA" -> el.copy(x = -nhw + (el.x + ohw), z = el.z / ohl * nhl)
+                    "DERECHA" -> el.copy(x = nhw - (ohw - el.x), z = el.z / ohl * nhl)
+                    else -> el.copy(x = el.x / ohw * nhw, z = el.z / ohl * nhl)
+                }
+            }
+        }
+        return serializeElements(moved)
+    }
+
+    private fun objectWallU(obj: ReconstructedElement, zone: SpatialZoneEntity): Float {
+        val hw = max(0.1f, zone.width * 0.5f)
+        val hl = max(0.1f, zone.length * 0.5f)
+        return when (obj.wallSide) {
+            "FRONTAL" -> (obj.x / hw + 1f) * 0.5f
+            "TRASERA" -> (-obj.x / hw + 1f) * 0.5f
+            "IZQUIERDA" -> (-obj.z / hl + 1f) * 0.5f
+            "DERECHA" -> (obj.z / hl + 1f) * 0.5f
+            else -> 0.5f
+        }
+    }
+
+    /**
+     * Zone-local placement for an object of size [along] x [depth] standing against [side] at the
+     * normalized wall coordinate [wallU] (same U convention as the viewer's wall panels).
+     */
+    private fun placeAgainstWall(side: String, wallU: Float, along: Float, depth: Float, hw: Float, hl: Float): Quad4 {
+        val inset = 0.10f
+        val t = wallU.coerceIn(0f, 1f) - 0.5f
+        return when (side) {
+            "FRONTAL" -> Quad4(
+                clampCentered(t * hw * 2f, hw - along * 0.5f - 0.14f),
+                -hl + depth * 0.5f + inset,
+                along,
+                depth
+            )
+            "TRASERA" -> Quad4(
+                clampCentered(-t * hw * 2f, hw - along * 0.5f - 0.14f),
+                hl - depth * 0.5f - inset,
+                along,
+                depth
+            )
+            "IZQUIERDA" -> Quad4(
+                -hw + depth * 0.5f + inset,
+                clampCentered(-t * hl * 2f, hl - along * 0.5f - 0.14f),
+                depth,
+                along
+            )
+            else -> Quad4(
+                hw - depth * 0.5f - inset,
+                clampCentered(t * hl * 2f, hl - along * 0.5f - 0.14f),
+                depth,
+                along
+            )
+        }
+    }
+
+    /** coerceIn that never throws: when the bounds cross (tiny zones) the upper bound wins. */
+    private fun Float.clampSafe(lo: Float, hi: Float): Float = if (lo <= hi) coerceIn(lo, hi) else hi
+
+    private fun clampCentered(v: Float, limit: Float): Float {
+        val l = max(0f, limit)
+        return v.coerceIn(-l, l)
+    }
+
+    /**
+     * Iterative 2D XZ AABB minimum-translation-vector solver. Guarantees that no two zones on the
+     * same floor level overlap (including wall thickness clearance).
+     */
+    fun resolveZoneOverlaps(zones: List<SpatialZoneEntity>, maxIterations: Int = 64): List<SpatialZoneEntity> {
         if (zones.size <= 1) return zones
         val mutable = zones.toMutableList()
         val floorGroups = mutable.indices.groupBy { mutable[it].floorLevel }
 
         for ((_, indices) in floorGroups) {
             if (indices.size <= 1) continue
-            repeat(28) {
+            for (iteration in 0 until maxIterations) {
                 var movedAny = false
                 for (aPos in indices.indices) {
                     val i = indices[aPos]
@@ -623,41 +735,271 @@ object GeometricReconstructionAnalyzer {
                         val zb = mutable[j]
                         val (haX, haZ) = rotatedHalfExtents(za.width, za.length, za.headingDeg)
                         val (hbX, hbZ) = rotatedHalfExtents(zb.width, zb.length, zb.headingDeg)
-
-                        val dx = zb.originX - za.originX
-                        val dz = zb.originZ - za.originZ
-                        val reqX = haX + hbX + WALL_CLEARANCE_METERS
-                        val reqZ = haZ + hbZ + WALL_CLEARANCE_METERS
-                        val overlapX = reqX - abs(dx)
-                        val overlapZ = reqZ - abs(dz)
-
+                        var dx = zb.originX - za.originX
+                        var dz = zb.originZ - za.originZ
+                        if (abs(dx) < 1e-4f && abs(dz) < 1e-4f) {
+                            // Perfectly coincident: separate deterministically along X
+                            dx = 1e-3f
+                        }
+                        val overlapX = haX + hbX + WALL_CLEARANCE_METERS - abs(dx)
+                        val overlapZ = haZ + hbZ + WALL_CLEARANCE_METERS - abs(dz)
                         if (overlapX > 0.005f && overlapZ > 0.005f) {
                             movedAny = true
-                            // Push along minimum penetration axis (keep earliest zone more anchored)
+                            // Earlier zones stay more anchored than later ones
                             if (overlapX <= overlapZ) {
                                 val dir = if (dx >= 0f) 1f else -1f
-                                val push = overlapX + 0.04f
+                                val push = overlapX + 0.02f
                                 mutable[i] = za.copy(originX = za.originX - dir * push * 0.25f)
                                 mutable[j] = zb.copy(originX = zb.originX + dir * push * 0.75f)
                             } else {
                                 val dir = if (dz >= 0f) 1f else -1f
-                                val push = overlapZ + 0.04f
+                                val push = overlapZ + 0.02f
                                 mutable[i] = za.copy(originZ = za.originZ - dir * push * 0.25f)
                                 mutable[j] = zb.copy(originZ = zb.originZ + dir * push * 0.75f)
                             }
                         }
                     }
                 }
-                if (!movedAny) return@repeat
+                if (!movedAny) break
             }
+            settleRemainingOverlaps(mutable, indices)
         }
         return mutable
+    }
+
+    /**
+     * Fallback for crowded layouts the iterative solver could not untangle: zones are re-placed one by
+     * one, each sliding along +X past whatever already-settled zone it still touches. Terminates
+     * because every slide moves a zone strictly beyond another zone's right edge.
+     */
+    private fun settleRemainingOverlaps(zones: MutableList<SpatialZoneEntity>, indices: List<Int>) {
+        val settled = ArrayList<Int>(indices.size)
+        for (i in indices) {
+            var guard = 0
+            while (guard++ <= indices.size * indices.size + 4) {
+                val blocker = settled.firstOrNull { zonesOverlap(zones[it], zones[i]) } ?: break
+                val (hbX, _) = rotatedHalfExtents(zones[blocker].width, zones[blocker].length, zones[blocker].headingDeg)
+                val (hiX, _) = rotatedHalfExtents(zones[i].width, zones[i].length, zones[i].headingDeg)
+                zones[i] = zones[i].copy(originX = zones[blocker].originX + hbX + hiX + WALL_CLEARANCE_METERS + 0.02f)
+            }
+            settled.add(i)
+        }
+    }
+
+    /** True when the two zones' footprints (plus wall clearance) intersect. */
+    fun zonesOverlap(a: SpatialZoneEntity, b: SpatialZoneEntity, clearance: Float = WALL_CLEARANCE_METERS): Boolean {
+        if (a.floorLevel != b.floorLevel) return false
+        val (haX, haZ) = rotatedHalfExtents(a.width, a.length, a.headingDeg)
+        val (hbX, hbZ) = rotatedHalfExtents(b.width, b.length, b.headingDeg)
+        return haX + hbX + clearance - abs(b.originX - a.originX) > 0.005f &&
+            haZ + hbZ + clearance - abs(b.originZ - a.originZ) > 0.005f
+    }
+
+    fun rotatedHalfExtents(width: Float, length: Float, headingDeg: Float): Pair<Float, Float> {
+        val rad = Math.toRadians(headingDeg.toDouble())
+        val c = abs(cos(rad)).toFloat()
+        val s = abs(sin(rad)).toFloat()
+        val hx = (width * c + length * s) * 0.5f
+        val hz = (width * s + length * c) * 0.5f
+        return hx to hz
     }
 
     fun serializeDepthGrid(grid: IntArray): String {
         val arr = JSONArray()
         for (v in grid) arr.put(v.coerceIn(0, 255))
         return arr.toString()
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Detectors
+    // ---------------------------------------------------------------------------------------------
+
+    private class VanishingPoint(val x: Float, val y: Float, val strength: Float, val leftShare: Float)
+
+    /**
+     * Votes for the vanishing point: every oblique edge pixel defines a line (perpendicular to its
+     * gradient) and votes for candidate points lying on it. The winner is the point most lines meet.
+     */
+    private fun estimateVanishingPoint(gx: FloatArray, gy: FloatArray, mag: FloatArray, w: Int, h: Int): VanishingPoint {
+        val candCols = 21
+        val candRows = 15
+        val candX = FloatArray(candCols) { (-0.25f + 1.5f * it / (candCols - 1)) * w }
+        val candY = FloatArray(candRows) { (0.05f + 0.9f * it / (candRows - 1)) * h }
+        val votes = FloatArray(candCols * candRows)
+        val leftVotes = FloatArray(candCols * candRows)
+        var totalWeight = 0f
+        val step = if (w * h > 20000) 2 else 1
+        val cosThreshold = 0.985f
+
+        var y = 1
+        while (y < h - 1) {
+            var x = 1
+            while (x < w - 1) {
+                val idx = y * w + x
+                val m = mag[idx]
+                if (m > 0.25f) {
+                    // Edge direction is perpendicular to the gradient
+                    val dx = -gy[idx] / m
+                    val dy = gx[idx] / m
+                    val adx = abs(dx)
+                    val ady = abs(dy)
+                    // Oblique only (15..75 degrees): vertical and horizontal lines carry no VP info here
+                    if (adx > 0.26f && ady > 0.26f) {
+                        totalWeight += m
+                        for (cy in 0 until candRows) {
+                            val vy = candY[cy] - y
+                            for (cx in 0 until candCols) {
+                                val vx = candX[cx] - x
+                                val len = sqrt(vx * vx + vy * vy)
+                                if (len < 4f) continue
+                                val cosA = abs(dx * vx + dy * vy) / len
+                                if (cosA > cosThreshold) {
+                                    val vote = m * (cosA - cosThreshold) / (1f - cosThreshold)
+                                    val c = cy * candCols + cx
+                                    votes[c] += vote
+                                    if (x < candX[cx]) leftVotes[c] += vote
+                                }
+                            }
+                        }
+                    }
+                }
+                x += step
+            }
+            y += step
+        }
+
+        if (totalWeight < 1e-3f) return VanishingPoint(0.5f, 0.5f, 0f, 0.5f)
+        var best = 0
+        for (c in 1 until votes.size) if (votes[c] > votes[best]) best = c
+        val bx = best % candCols
+        val by = best / candCols
+        // Normalize: a perfect VP collects ~half of each voting line's max weight on average
+        val strength = (votes[best] / (totalWeight * 0.5f)).coerceIn(0f, 1f)
+        val leftShare = if (votes[best] > 1e-6f) leftVotes[best] / votes[best] else 0.5f
+        return VanishingPoint(candX[bx] / w, candY[by] / h, strength, leftShare)
+    }
+
+    private class Seam(val row: Int, val found: Boolean)
+
+    private fun computeRowMeanColors(pixels: IntArray, w: Int, h: Int): Array<FloatArray> {
+        val out = Array(h) { FloatArray(3) }
+        val x0 = (w * 0.1f).toInt()
+        val x1 = max(x0 + 1, (w * 0.9f).toInt())
+        for (y in 0 until h) {
+            var r = 0f
+            var g = 0f
+            var b = 0f
+            val off = y * w
+            for (x in x0 until x1) {
+                val c = pixels[off + x]
+                r += PixelMath.red(c)
+                g += PixelMath.green(c)
+                b += PixelMath.blue(c)
+            }
+            val cnt = (x1 - x0).toFloat()
+            out[y][0] = r / cnt / 255f
+            out[y][1] = g / cnt / 255f
+            out[y][2] = b / cnt / 255f
+        }
+        return out
+    }
+
+    /**
+     * Finds the strongest horizontal boundary between [fromNorm] and [toNorm] of the image height,
+     * combining horizontal edge energy with the color contrast between the bands above and below.
+     */
+    private fun findSeam(rowEnergy: FloatArray, rowColor: Array<FloatArray>, h: Int, fromNorm: Float, toNorm: Float): Seam {
+        val k = max(2, h / 20)
+        val y0 = max(k, (h * fromNorm).toInt())
+        val y1 = min(h - k - 1, (h * toNorm).toInt())
+        if (y1 <= y0) return Seam((h * (fromNorm + toNorm) / 2f).toInt().coerceIn(0, h - 1), false)
+
+        var medianEnergy: Float
+        run {
+            val sorted = rowEnergy.copyOfRange(1, max(2, h - 1)).sorted()
+            medianEnergy = sorted[sorted.size / 2]
+        }
+        var bestRow = (y0 + y1) / 2
+        var bestScore = -1f
+        var bestContrast = 0f
+        var bestEnergy = 0f
+        for (y in y0..y1) {
+            val energy = (rowEnergy[y] + 0.5f * rowEnergy[y - 1] + 0.5f * rowEnergy[y + 1]) / 2f
+            var dr = 0f
+            var dg = 0f
+            var db = 0f
+            for (t in 1..k) {
+                dr += rowColor[y + t - 1][0] - rowColor[y - t][0]
+                dg += rowColor[y + t - 1][1] - rowColor[y - t][1]
+                db += rowColor[y + t - 1][2] - rowColor[y - t][2]
+            }
+            val contrast = sqrt((dr * dr + dg * dg + db * db) / 3f) / k
+            val score = energy * 1.0f + contrast * 2.2f
+            if (score > bestScore) {
+                bestScore = score
+                bestRow = y
+                bestContrast = contrast
+                bestEnergy = energy
+            }
+        }
+        val found = bestContrast > 0.045f || (bestEnergy > 0.06f && bestEnergy > medianEnergy * 2.2f)
+        return Seam(bestRow, found)
+    }
+
+    private fun inferSurfaceSide(
+        seamsFound: Boolean,
+        edgeDensity: Float,
+        verticalRatio: Float,
+        vp: VanishingPoint,
+        meanLuma: Float,
+        meanSat: Float,
+    ): String {
+        // Conservative: only flag pure floor/ceiling close-ups when perspective evidence is strong.
+        if (seamsFound || edgeDensity < 0.05f || vp.strength < 0.35f || verticalRatio > 0.60f) return "FRONTAL"
+        return when {
+            vp.y < 0.12f -> "SUELO" // floor lines converge above the frame: camera pointing down
+            vp.y > 0.88f && meanLuma > 0.55f && meanSat < 0.25f -> "TECHO"
+            else -> "FRONTAL"
+        }
+    }
+
+    /**
+     * Sky = a smooth, bluish top band that is bright in absolute terms and clearly brighter than the
+     * photo as a whole (daylight sky is the brightest region outdoors). Pale blue painted walls have
+     * the same hue but not that brightness margin, so they stay indoors.
+     */
+    private fun isSkyLike(pixels: IntArray, gradMag: FloatArray, w: Int, h: Int, meanLuma: Float): Boolean {
+        val yEnd = max(1, h / 4)
+        var r = 0L
+        var g = 0L
+        var b = 0L
+        var grad = 0f
+        var cnt = 0
+        for (y in 0 until yEnd) {
+            val off = y * w
+            for (x in 0 until w) {
+                val c = pixels[off + x]
+                r += PixelMath.red(c)
+                g += PixelMath.green(c)
+                b += PixelMath.blue(c)
+                grad += gradMag[off + x]
+                cnt++
+            }
+        }
+        if (cnt == 0) return false
+        val mr = r.toFloat() / cnt
+        val mg = g.toFloat() / cnt
+        val mb = b.toFloat() / cnt
+        val lum = (0.299f * mr + 0.587f * mg + 0.114f * mb) / 255f
+        val meanGrad = grad / cnt
+        return mb > mr + 18f && mb >= mg && lum > 0.62f && lum > meanLuma + 0.10f && meanGrad < 0.10f
+    }
+
+    private fun average(arr: FloatArray): Float {
+        if (arr.isEmpty()) return 0f
+        var s = 0f
+        for (v in arr) s += v
+        return s / arr.size
     }
 
     private fun computeMonocularDepthGrid(
@@ -671,14 +1013,14 @@ object GeometricReconstructionAnalyzer {
         meanWallLuma: Float,
     ): IntArray {
         val raw = FloatArray(GRID_SIZE * GRID_SIZE)
-        val y0 = (h * yStartNorm).toInt().coerceIn(0, h - 2)
+        val y0 = (h * yStartNorm).toInt().coerceIn(0, h - 1)
         val y1 = (h * yEndNorm).toInt().coerceIn(y0 + 1, h)
         val bandH = max(1, y1 - y0)
 
         for (gy in 0 until GRID_SIZE) {
             val py0 = y0 + (gy * bandH) / GRID_SIZE
             val py1 = max(py0 + 1, y0 + ((gy + 1) * bandH) / GRID_SIZE)
-            val vNorm = gy.toFloat() / (GRID_SIZE - 1) // 0=top, 1=bottom
+            val vNorm = gy.toFloat() / (GRID_SIZE - 1)
             for (gx in 0 until GRID_SIZE) {
                 val px0 = (gx * w) / GRID_SIZE
                 val px1 = max(px0 + 1, ((gx + 1) * w) / GRID_SIZE)
@@ -699,8 +1041,7 @@ object GeometricReconstructionAnalyzer {
                 val cellLum = lumSum / max(1, cnt)
                 val cellGrad = (gradSum / max(1, cnt)).coerceIn(0f, 1.2f)
                 val cellSat = satSum / max(1, cnt)
-
-                // Dark shadowed cavities recess inward (<0); bright high-detail foreground features protrude (>0)
+                // Dark shadowed cavities recess (<0); bright detailed foreground protrudes (>0)
                 val shadeCue = (cellLum - meanWallLuma) * 0.85f
                 val edgeRelief = (cellGrad - 0.16f) * 0.65f
                 val satCue = (cellSat - 0.22f) * 0.30f
@@ -709,7 +1050,6 @@ object GeometricReconstructionAnalyzer {
             }
         }
 
-        // Smooth with 3x3 box pass so vertices create clean continuous 3D architectural relief
         val smooth = FloatArray(GRID_SIZE * GRID_SIZE)
         var minV = Float.POSITIVE_INFINITY
         var maxV = Float.NEGATIVE_INFINITY
@@ -733,14 +1073,18 @@ object GeometricReconstructionAnalyzer {
             }
         }
 
+        // Flat walls stay flat: the range floor keeps tiny noise from being stretched to full relief
         val range = max(0.25f, maxV - minV)
+        val mid = (minV + maxV) * 0.5f
         val out = IntArray(GRID_SIZE * GRID_SIZE)
         for (i in smooth.indices) {
-            val norm01 = ((smooth[i] - minV) / range).coerceIn(0f, 1f)
+            val norm01 = (0.5f + (smooth[i] - mid) / range).coerceIn(0f, 1f)
             out[i] = (norm01 * 255f).roundToInt().coerceIn(0, 255)
         }
         return out
     }
+
+    private class Opening(val found: Boolean, val u: Float, val width: Float)
 
     private fun detectDoorway(
         luma: FloatArray,
@@ -749,10 +1093,10 @@ object GeometricReconstructionAnalyzer {
         h: Int,
         ceilSplitY: Float,
         floorSplitY: Float,
-        meanLuma: Float
-    ): Triple<Boolean, Float, Float> {
+        meanLuma: Float,
+    ): Opening {
         val yTop = (h * (ceilSplitY + (floorSplitY - ceilSplitY) * 0.16f)).toInt().coerceIn(1, h - 2)
-        val yBot = (h * floorSplitY).toInt().coerceIn(yTop + 4, h - 1)
+        val yBot = (h * floorSplitY).toInt().coerceIn(yTop + 1, h - 1)
         val bandH = max(1, yBot - yTop)
 
         val colDark = FloatArray(w)
@@ -768,10 +1112,12 @@ object GeometricReconstructionAnalyzer {
             colEdge[x] = gSum / bandH
         }
 
-        val winW = max(8, (w * 0.20f).toInt())
+        val winW = max(3, (w * 0.20f).toInt())
         var bestX = -1
         var bestScore = 0f
-        for (x in (w * 0.14f).toInt()..(w * 0.86f - winW).toInt()) {
+        val xStart = max(1, (w * 0.14f).toInt())
+        val xEnd = min(w - 2 - winW, (w * 0.86f - winW).toInt())
+        for (x in xStart..xEnd) {
             var darkAcc = 0f
             for (k in x until x + winW) darkAcc += colDark[k]
             val avgDark = darkAcc / winW
@@ -783,9 +1129,9 @@ object GeometricReconstructionAnalyzer {
             }
         }
         return if (bestX >= 0 && bestScore > 0.24f) {
-            Triple(true, (bestX + winW * 0.5f) / w.toFloat(), (winW.toFloat() / w).coerceIn(0.18f, 0.30f))
+            Opening(true, (bestX + winW * 0.5f) / w.toFloat(), (winW.toFloat() / w).coerceIn(0.18f, 0.30f))
         } else {
-            Triple(false, 0.5f, 0.22f)
+            Opening(false, 0.5f, 0.22f)
         }
     }
 
@@ -796,16 +1142,18 @@ object GeometricReconstructionAnalyzer {
         h: Int,
         ceilSplitY: Float,
         floorSplitY: Float,
-        meanLuma: Float
-    ): Triple<Boolean, Float, Float> {
+        meanLuma: Float,
+    ): Opening {
         val yTop = (h * (ceilSplitY + (floorSplitY - ceilSplitY) * 0.10f)).toInt().coerceIn(1, h - 2)
-        val yBot = (h * (ceilSplitY + (floorSplitY - ceilSplitY) * 0.62f)).toInt().coerceIn(yTop + 4, h - 1)
-        val bandH = max(1, yBot - yTop)
+        val yBot = (h * (ceilSplitY + (floorSplitY - ceilSplitY) * 0.62f)).toInt().coerceIn(yTop + 1, h - 1)
 
-        val winW = max(10, (w * 0.24f).toInt())
+        val winW = max(3, (w * 0.24f).toInt())
         var bestX = -1
         var bestScore = 0f
-        for (x in (w * 0.12f).toInt()..(w * 0.88f - winW).toInt() step 2) {
+        val xStart = max(0, (w * 0.12f).toInt())
+        val xEnd = min(w - winW, (w * 0.88f - winW).toInt())
+        var x = xStart
+        while (x <= xEnd) {
             var brightSum = 0f
             var lowSatSum = 0f
             var cnt = 0
@@ -820,24 +1168,24 @@ object GeometricReconstructionAnalyzer {
             val avgBright = brightSum / max(1, cnt)
             val avgLowSat = lowSatSum / max(1, cnt)
             val delta = avgBright - meanLuma
-            if (avgBright > 0.68f && delta > 0.15f) {
+            if (avgBright > 0.58f && delta > 0.17f) {
                 val score = delta * 1.5f + avgLowSat * 0.25f
                 if (score > bestScore) {
                     bestScore = score
                     bestX = x
                 }
             }
+            x += 2
         }
         return if (bestX >= 0 && bestScore > 0.32f) {
-            Triple(true, (bestX + winW * 0.5f) / w.toFloat(), (winW.toFloat() / w).coerceIn(0.20f, 0.38f))
+            Opening(true, (bestX + winW * 0.5f) / w.toFloat(), (winW.toFloat() / w).coerceIn(0.20f, 0.38f))
         } else {
-            Triple(false, 0.5f, 0.26f)
+            Opening(false, 0.5f, 0.26f)
         }
     }
 
     private fun detectForegroundObjects(
         pixels: IntArray,
-        luma: FloatArray,
         gradMag: FloatArray,
         w: Int,
         h: Int,
@@ -849,17 +1197,18 @@ object GeometricReconstructionAnalyzer {
     ): List<SalientObjectCandidate> {
         val slots = 5
         val yStart = (h * (ceilSplitY + (floorSplitY - ceilSplitY) * 0.34f)).toInt().coerceIn(1, h - 2)
-        val yEnd = (h * min(0.92f, floorSplitY + 0.06f)).toInt().coerceIn(yStart + 4, h)
+        val yEnd = (h * min(0.92f, floorSplitY + 0.06f)).toInt().coerceIn(yStart + 1, h)
         val results = mutableListOf<SalientObjectCandidate>()
 
         for (s in 0 until slots) {
             val uCenter = (s + 0.5f) / slots.toFloat()
-            // Do not place furniture directly blocking a detected doorway
             if (doorwayU >= 0f && abs(uCenter - doorwayU) < 0.18f) continue
 
             val x0 = (s * w) / slots
-            val x1 = ((s + 1) * w) / slots
-            var rSum = 0L; var gSum = 0L; var bSum = 0L
+            val x1 = max(x0 + 1, ((s + 1) * w) / slots)
+            var rSum = 0L
+            var gSum = 0L
+            var bSum = 0L
             var colorDiffSum = 0f
             var gradSum = 0f
             var cnt = 0
@@ -867,10 +1216,11 @@ object GeometricReconstructionAnalyzer {
                 val off = y * w
                 for (x in x0 until x1) {
                     val px = pixels[off + x]
-                    val r = Color.red(px); val g = Color.green(px); val b = Color.blue(px)
+                    val r = PixelMath.red(px)
+                    val g = PixelMath.green(px)
+                    val b = PixelMath.blue(px)
                     rSum += r; gSum += g; bSum += b
-                    val diff = (abs(r - wallRgb[0]) + abs(g - wallRgb[1]) + abs(b - wallRgb[2])) / (3f * 255f)
-                    colorDiffSum += diff
+                    colorDiffSum += (abs(r - wallRgb[0]) + abs(g - wallRgb[1]) + abs(b - wallRgb[2])) / (3f * 255f)
                     gradSum += gradMag[off + x]
                     cnt++
                 }
@@ -885,15 +1235,15 @@ object GeometricReconstructionAnalyzer {
                 val g = (gSum / cnt).toInt().coerceIn(0, 255)
                 val b = (bSum / cnt).toInt().coerceIn(0, 255)
 
-                // Check upper wall height in same column to distinguish tall shelf/column vs low counter/furniture
-                val upperY0 = (h * ceilSplitY).toInt().coerceIn(0, yStart - 1)
+                val upperY0 = (h * ceilSplitY).toInt().coerceIn(0, max(0, yStart - 1))
                 var upperDiff = 0f
                 var uCnt = 0
                 for (y in upperY0 until yStart) {
                     val off = y * w
                     for (x in x0 until x1) {
                         val px = pixels[off + x]
-                        upperDiff += (abs(Color.red(px) - wallRgb[0]) + abs(Color.green(px) - wallRgb[1]) + abs(Color.blue(px) - wallRgb[2])) / (3f * 255f)
+                        upperDiff += (abs(PixelMath.red(px) - wallRgb[0]) + abs(PixelMath.green(px) - wallRgb[1]) +
+                            abs(PixelMath.blue(px) - wallRgb[2])) / (3f * 255f)
                         uCnt++
                     }
                 }
@@ -905,7 +1255,6 @@ object GeometricReconstructionAnalyzer {
                     avgDiff > 0.22f -> QuadObj("COUNTER", "Mueble / Mostrador", 0.36f, 0.30f)
                     else -> QuadObj("FURNITURE", "Mobiliario", 0.32f, 0.26f)
                 }
-
                 results.add(
                     SalientObjectCandidate(
                         uCenter = uCenter,
@@ -913,7 +1262,7 @@ object GeometricReconstructionAnalyzer {
                         heightNorm = hNorm,
                         kind = kind,
                         label = label,
-                        colorHex = rgbToHex(r, g, b),
+                        colorHex = PixelMath.hex(r, g, b),
                         prominence = prominence
                     )
                 )
@@ -922,49 +1271,64 @@ object GeometricReconstructionAnalyzer {
         return results.sortedByDescending { it.prominence }.take(2)
     }
 
-    private fun parseElements(json: String): List<ReconstructedElement> {
-        return try {
-            val arr = JSONArray(json)
-            (0 until arr.length()).mapNotNull { i ->
-                arr.optJSONObject(i)?.let { ReconstructedElement.fromJson(it) }
-            }
-        } catch (_: Exception) {
-            emptyList()
-        }
-    }
-
-    private fun rotatedHalfExtents(width: Float, length: Float, headingDeg: Float): Pair<Float, Float> {
-        val rad = Math.toRadians(headingDeg.toDouble())
-        val c = abs(cos(rad)).toFloat()
-        val s = abs(sin(rad)).toFloat()
-        val hx = (width * c + length * s) * 0.5f
-        val hz = (width * s + length * c) * 0.5f
-        return hx to hz
-    }
-
-    private fun sampleBandAverageRgb(
+    /**
+     * Band average with one trimming pass: pixels far from the first mean (furniture, frames,
+     * shadows) are discarded so the result reflects the dominant surface color.
+     */
+    private fun robustBandAverageRgb(
         pixels: IntArray, w: Int, h: Int,
-        y0Norm: Float, y1Norm: Float, x0Norm: Float, x1Norm: Float
+        y0Norm: Float, y1Norm: Float, x0Norm: Float, x1Norm: Float,
     ): IntArray {
         val x0 = (w * x0Norm).toInt().coerceIn(0, w - 1)
         val x1 = (w * x1Norm).toInt().coerceIn(x0 + 1, w)
         val y0 = (h * y0Norm).toInt().coerceIn(0, h - 1)
         val y1 = (h * y1Norm).toInt().coerceIn(y0 + 1, h)
-        var r = 0L; var g = 0L; var b = 0L; var cnt = 0
+        var r = 0L
+        var g = 0L
+        var b = 0L
+        var cnt = 0
         for (y in y0 until y1) {
             val off = y * w
             for (x in x0 until x1) {
                 val px = pixels[off + x]
-                r += Color.red(px); g += Color.green(px); b += Color.blue(px)
+                r += PixelMath.red(px); g += PixelMath.green(px); b += PixelMath.blue(px)
                 cnt++
             }
         }
         if (cnt == 0) return intArrayOf(96, 102, 112)
-        return intArrayOf((r / cnt).toInt(), (g / cnt).toInt(), (b / cnt).toInt())
+        val mr = r.toFloat() / cnt
+        val mg = g.toFloat() / cnt
+        val mb = b.toFloat() / cnt
+
+        var tr = 0L
+        var tg = 0L
+        var tb = 0L
+        var tc = 0
+        val limit = 48f
+        for (y in y0 until y1) {
+            val off = y * w
+            for (x in x0 until x1) {
+                val px = pixels[off + x]
+                val pr = PixelMath.red(px)
+                val pg = PixelMath.green(px)
+                val pb = PixelMath.blue(px)
+                if (abs(pr - mr) + abs(pg - mg) + abs(pb - mb) < limit * 3f) {
+                    tr += pr; tg += pg; tb += pb
+                    tc++
+                }
+            }
+        }
+        return if (tc >= cnt / 4 && tc > 0) {
+            intArrayOf((tr / tc).toInt(), (tg / tc).toInt(), (tb / tc).toInt())
+        } else {
+            intArrayOf(mr.roundToInt(), mg.roundToInt(), mb.roundToInt())
+        }
     }
 
-    private fun describeMaterialFromRgb(prefix: String, rgb: IntArray): String {
-        val r = rgb[0]; val g = rgb[1]; val b = rgb[2]
+    fun describeMaterialFromRgb(prefix: String, rgb: IntArray): String {
+        val r = rgb[0]
+        val g = rgb[1]
+        val b = rgb[2]
         val lum = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
         val warmth = (r - b) / 255f
         return when {
@@ -974,18 +1338,6 @@ object GeometricReconstructionAnalyzer {
             abs(r - g) < 16 && abs(g - b) < 16 -> "$prefix hormigón / neutro"
             else -> "$prefix revestimiento texturizado"
         }
-    }
-
-    private fun rgbToHex(r: Int, g: Int, b: Int): String {
-        return String.format("#%02X%02X%02X", r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
-    }
-
-    private fun scaleBitmapMax(src: Bitmap, maxDim: Int): Bitmap {
-        val w = src.width
-        val h = src.height
-        if (w <= maxDim && h <= maxDim) return src
-        val ratio = min(maxDim.toFloat() / w, maxDim.toFloat() / h)
-        return Bitmap.createScaledBitmap(src, max(1, (w * ratio).toInt()), max(1, (h * ratio).toInt()), true)
     }
 
     private data class Quad4(val a: Float, val b: Float, val c: Float, val d: Float)

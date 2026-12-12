@@ -150,49 +150,99 @@ void main() {
 }
 `;
 
+/** Tells the app the viewer cannot work (no WebGL2, shader failure...), so it can explain why. */
+function reportEngineError(code, message) {
+  console.warn("[engine] " + code + ": " + message);
+  try {
+    if (window.AndroidBridge && window.AndroidBridge.onEngineError) {
+      window.AndroidBridge.onEngineError(String(code), String(message));
+    }
+  } catch (_) { /* bridge unavailable */ }
+}
+
+function showViewerNotice(text) {
+  let el = document.getElementById("viewerNotice");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "viewerNotice";
+    el.style.cssText = "position:fixed;left:24px;right:24px;top:40%;padding:16px 18px;border-radius:14px;" +
+      "background:rgba(24,24,27,0.94);border:1px solid #3F3F46;color:#E4E4E7;font-size:14px;line-height:1.4;" +
+      "text-align:center;z-index:30;pointer-events:none;";
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.style.display = text ? "block" : "none";
+}
+
 function compileShader(type, src) {
   const s = gl.createShader(type);
+  if (!s) return null;
   gl.shaderSource(s, src);
   gl.compileShader(s);
-  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
-    console.error("Shader error:", gl.getShaderInfoLog(s));
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) {
+    reportEngineError("SHADER", gl.getShaderInfoLog(s) || "compile failed");
+    gl.deleteShader(s);
+    return null;
   }
   return s;
 }
 
 function createProgram(vsSrc, fsSrc) {
-  const prog = gl.createProgram();
   const vs = compileShader(gl.VERTEX_SHADER, vsSrc);
   const fs = compileShader(gl.FRAGMENT_SHADER, fsSrc);
+  if (!vs || !fs) return null;
+  const prog = gl.createProgram();
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
   gl.linkProgram(prog);
   gl.deleteShader(vs);
   gl.deleteShader(fs);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS) && !gl.isContextLost()) {
+    reportEngineError("SHADER", gl.getProgramInfoLog(prog) || "link failed");
+    return null;
+  }
   return prog;
 }
 
-const meshProgram = gl ? createProgram(VERT_SRC, FRAG_SRC) : null;
-const lineProgram = gl ? createProgram(LINE_VERT_SRC, LINE_FRAG_SRC) : null;
+let meshProgram = null;
+let lineProgram = null;
+let uMesh = null;
+let uLine = null;
+/** True between "webglcontextlost" and "webglcontextrestored": every GL object is invalid. */
+let contextLost = false;
 
-const uMesh = meshProgram ? {
-  uViewProj: gl.getUniformLocation(meshProgram, "uViewProj"),
-  uModel: gl.getUniformLocation(meshProgram, "uModel"),
-  uTexture: gl.getUniformLocation(meshProgram, "uTexture"),
-  uHasTexture: gl.getUniformLocation(meshProgram, "uHasTexture"),
-  uRenderMode: gl.getUniformLocation(meshProgram, "uRenderMode"),
-  uZoneColor: gl.getUniformLocation(meshProgram, "uZoneColor"),
-  uBaseColor: gl.getUniformLocation(meshProgram, "uBaseColor"),
-  uHighlight: gl.getUniformLocation(meshProgram, "uHighlight"),
-  uAlpha: gl.getUniformLocation(meshProgram, "uAlpha"),
-  uGhostMode: gl.getUniformLocation(meshProgram, "uGhostMode"),
-  uEyePos: gl.getUniformLocation(meshProgram, "uEyePos"),
-} : null;
+/** (Re)creates programs and uniform locations: at start-up and after a WebGL context restore. */
+function initGlPrograms() {
+  meshProgram = createProgram(VERT_SRC, FRAG_SRC);
+  lineProgram = createProgram(LINE_VERT_SRC, LINE_FRAG_SRC);
+  if (!meshProgram || !lineProgram) return false;
+  uMesh = {
+    uViewProj: gl.getUniformLocation(meshProgram, "uViewProj"),
+    uModel: gl.getUniformLocation(meshProgram, "uModel"),
+    uTexture: gl.getUniformLocation(meshProgram, "uTexture"),
+    uHasTexture: gl.getUniformLocation(meshProgram, "uHasTexture"),
+    uRenderMode: gl.getUniformLocation(meshProgram, "uRenderMode"),
+    uZoneColor: gl.getUniformLocation(meshProgram, "uZoneColor"),
+    uBaseColor: gl.getUniformLocation(meshProgram, "uBaseColor"),
+    uHighlight: gl.getUniformLocation(meshProgram, "uHighlight"),
+    uAlpha: gl.getUniformLocation(meshProgram, "uAlpha"),
+    uGhostMode: gl.getUniformLocation(meshProgram, "uGhostMode"),
+    uEyePos: gl.getUniformLocation(meshProgram, "uEyePos"),
+  };
+  uLine = {
+    uViewProj: gl.getUniformLocation(lineProgram, "uViewProj"),
+    uColor: gl.getUniformLocation(lineProgram, "uColor"),
+  };
+  return true;
+}
 
-const uLine = lineProgram ? {
-  uViewProj: gl.getUniformLocation(lineProgram, "uViewProj"),
-  uColor: gl.getUniformLocation(lineProgram, "uColor"),
-} : null;
+const glReady = gl ? initGlPrograms() : false;
+if (!gl) {
+  showViewerNotice("Este dispositivo no admite WebGL2, necesario para el visor 3D. Tus proyectos y fotos siguen guardados; puedes exportarlos a GLB o JSON.");
+  reportEngineError("NO_WEBGL2", "WebGL2 no disponible en este WebView");
+} else if (!glReady) {
+  showViewerNotice("No se pudo iniciar el visor 3D en este dispositivo.");
+}
 
 // Ground reference grid VAO (sits below floor slab at y = -0.155 to eliminate Z-fighting)
 let gridVao = null;
@@ -200,7 +250,7 @@ let gridVbo = null;
 let gridVertexCount = 0;
 
 function initGridGeometry() {
-  if (!gl) return;
+  if (!gl || contextLost) return;
   const pts = [];
   const half = 28;
   for (let i = -half; i <= half; i++) {
@@ -229,6 +279,8 @@ const EYE_VEC = [0, 0, 0];
 const LOOK_VEC = [0, 0, 0];
 const UP_VEC = [0, 1, 0];
 const UP_PLAN_2D = [0, 0, -1];
+const ORBIT_FOV_Y = 0.84;
+const ORBIT_MAX_DISTANCE = 150;
 const WIRE_QUEUE = [];
 const GHOST_QUEUE = []; // Reused per-frame list of translucent panels [zr, panel, isHighlighted]
 
@@ -255,6 +307,7 @@ const state = {
     objects: "SOLID",
   },
   pendingThumbnailCapture: false,
+  autoCutaway: true, // ORBIT: walls facing the camera are drawn translucent
   orbit: {
     target: [0, 1.3, 0],
     yaw: 0.72,
@@ -354,7 +407,7 @@ function disposeUnusedTextures(activeUrls) {
 }
 
 function getOrLoadTexture(url) {
-  if (!gl || !url) return null;
+  if (!gl || contextLost || !url) return null;
   if (state.textureCache.has(url)) return state.textureCache.get(url);
 
   const tex = gl.createTexture();
@@ -365,7 +418,7 @@ function getOrLoadTexture(url) {
   const img = new Image();
   img.crossOrigin = "anonymous";
   img.onload = () => {
-    if (!state.textureCache.has(url)) return;
+    if (contextLost || state.textureCache.get(url) !== tex) return;
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
     gl.generateMipmap(gl.TEXTURE_2D);
@@ -374,6 +427,10 @@ function getOrLoadTexture(url) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     markUserActivity();
+  };
+  img.onerror = () => {
+    // Missing/corrupt texture: keep the neutral 1x1 placeholder instead of breaking the scene
+    console.warn("[engine] texture failed: " + url);
   };
   img.src = url;
   return tex;
@@ -446,10 +503,11 @@ function uploadPanelToGpu(mesh, textureUrl, segmentIds, baseColor, layer) {
     segmentIds,
     baseColor: new Float32Array(baseColor),
     layer, // "floor" | "walls" | "ceiling" | "objects"
-    originalTriangles: mesh.originalTriangles,
-    reducedTriangles: mesh.reducedTriangles,
-    vertexCount: mesh.vertexCount,
+    originalTriangles: Number.isFinite(mesh.originalTriangles) ? mesh.originalTriangles : mesh.indices.length / 3,
+    reducedTriangles: Number.isFinite(mesh.reducedTriangles) ? mesh.reducedTriangles : mesh.indices.length / 3,
+    vertexCount: Number.isFinite(mesh.vertexCount) ? mesh.vertexCount : mesh.positions.length / 3,
     gpuBytes,
+    cutaway: null,
   };
 }
 
@@ -461,7 +519,7 @@ function uploadPanelToGpu(mesh, textureUrl, segmentIds, baseColor, layer) {
  * - 3D recessed door/window jamb frames & volumetric interior objects (furniture/counters/columns)
  */
 function rebuildSceneGeometry() {
-  if (!gl) return;
+  if (!gl || !glReady || contextLost) return;
   disposeAllGeometry();
 
   const effectiveQem = getEffectiveDecimationPercent();
@@ -611,11 +669,18 @@ function rebuildSceneGeometry() {
       const [bx, by, bz, bw, bh, bd, omitMask] = ws.box;
       const shellMesh = buildClosedBoxMesh(bx, by, bz, bw, bh, bd, xform, xformN, omitMask);
       pushPanel(shellMesh, null, [`${zone.id}_${ws.segName}`], [0.28, 0.31, 0.37], "walls");
+      // Outward normal and a point of this wall in world space: ORBIT view ghosts the walls that
+      // face the camera so the textured room interior stays visible (doll-house cut-away).
+      const outN = xformN(-ws.innerNormal[0], 0, -ws.innerNormal[2]);
+      const wallMid = lerp3(ws.pLeftBot, ws.pRightBot, 0.5);
+      const wallPt = xform(wallMid[0], 0, wallMid[2]);
+      panels[panels.length - 1].cutaway = [outN[0], outN[2], wallPt[0], wallPt[2]];
 
-      // Inner textured surface split into up to 4 seamless consecutive bays for multi-photo walls
-      const bayPhotos = sidePhotos.length > 0 ? sidePhotos.slice(0, 4) : [null];
+      // Inner textured surface split into up to 8 seamless consecutive bays (one per photo) — the
+      // scan engine places openings with the same bay split (SceneAssembler.MAX_DISPLAYED_BAYS).
+      const bayPhotos = sidePhotos.length > 0 ? sidePhotos.slice(0, 8) : [null];
       const bayCount = bayPhotos.length;
-      const segU = Math.max(4, Math.min(10, Math.round((ws.len / bayCount) * 2.2)));
+      const segU = Math.max(3, Math.min(10, Math.round((ws.len / bayCount) * 2.2)));
       const segV = Math.max(5, Math.min(10, Math.round(h * 2.4)));
 
       for (let bi = 0; bi < bayCount; bi++) {
@@ -802,16 +867,22 @@ function fitCameraToScene() {
   const cz = (minZ + maxZ) * 0.5;
   const spanX = Math.max(3.5, maxX - minX);
   const spanZ = Math.max(3.5, maxZ - minZ);
-  const radius = Math.max(3.5, Math.hypot(spanX, maxY - minY, spanZ) * 0.62);
+  // Bounding sphere of the scene, framed with the narrowest field of view of the screen
+  const radius = Math.max(2.5, Math.hypot(spanX, maxY - minY, spanZ) * 0.5);
+  const aspect = Math.max(0.2, (canvas.clientWidth || 1) / Math.max(1, canvas.clientHeight || 1));
+  const halfV = ORBIT_FOV_Y * 0.5;
+  const halfH = Math.atan(Math.tan(halfV) * aspect);
+  const halfFov = Math.min(halfV, halfH);
 
   state.orbit.target[0] = cx;
   state.orbit.target[1] = cy * 0.72;
   state.orbit.target[2] = cz;
-  state.orbit.distance = radius * 1.48;
+  state.orbit.distance = Math.min(ORBIT_MAX_DISTANCE, Math.max(4.5, (radius / Math.sin(halfFov)) * 1.0));
 
   state.plan2d.centerX = cx;
   state.plan2d.centerZ = cz;
-  state.plan2d.zoom = Math.max(3.5, Math.max(spanX, spanZ) * 0.78);
+  // Orthographic half-height that fits both dimensions on screen
+  state.plan2d.zoom = Math.max(3.5, Math.max(spanZ * 0.56, (spanX * 0.56) / aspect));
 
   state.fps.pos[0] = cx;
   state.fps.pos[1] = Math.max(1.65, minY + 1.65);
@@ -890,7 +961,7 @@ canvas.addEventListener("pointermove", (e) => {
 
     if (lastPinchDist > 1) {
       const scale = lastPinchDist / Math.max(1, dist);
-      state.orbit.distance = Math.max(2.2, Math.min(60.0, state.orbit.distance * scale));
+      state.orbit.distance = Math.max(2.2, Math.min(ORBIT_MAX_DISTANCE, state.orbit.distance * scale));
     }
 
     const panScale = state.orbit.distance * 0.0018;
@@ -916,6 +987,19 @@ function removePointer(e) {
 }
 canvas.addEventListener("pointerup", removePointer);
 canvas.addEventListener("pointercancel", removePointer);
+
+// Mouse wheel / trackpad zoom (tablets and Chromebooks with a mouse, desktop browsers)
+canvas.addEventListener("wheel", (e) => {
+  if (state.cameraMode === "FPS") return;
+  e.preventDefault();
+  markUserActivity();
+  const factor = Math.exp(Math.max(-0.4, Math.min(0.4, e.deltaY * 0.0015)));
+  if (state.cameraMode === "PLAN_2D") {
+    state.plan2d.zoom = Math.max(2.0, Math.min(45.0, state.plan2d.zoom * factor));
+  } else {
+    state.orbit.distance = Math.max(2.2, Math.min(ORBIT_MAX_DISTANCE, state.orbit.distance * factor));
+  }
+}, { passive: false });
 
 // Virtual Joystick for First-Person Simulator Mode
 let joyPointerId = null;
@@ -1100,6 +1184,7 @@ function rebuildFloatingLabelElements() {
       wx: Number(zone.originX) || 0,
       wy: (Number(zone.originY) || 0) + (Number(zone.height) || 2.8) + 0.38,
       wz: Number(zone.originZ) || 0,
+      zoneId: String(zone.id),
       visible: false,
       lastTx: "",
     });
@@ -1146,6 +1231,7 @@ function rebuildFloatingLabelElements() {
       wx: Number(note.posX) || 0,
       wy: Number(note.posY) || 1.8,
       wz: Number(note.posZ) || 0,
+      zoneId: note.zoneId ? String(note.zoneId) : null,
       visible: false,
       lastTx: "",
     });
@@ -1164,12 +1250,32 @@ function updateFloatingLabelsProjection() {
   const cssH = canvas.clientHeight;
   if (cssW <= 0 || cssH <= 0) return;
 
+  // Walking (FPS): labels are not occluded by walls, so only show the room the camera is in and
+  // anything close by — otherwise every room of the house floats in front of the current wall.
+  const fpsMode = state.cameraMode === "FPS";
+  let fpsZoneId = null;
+  if (fpsMode) {
+    for (const zr of state.zoneRenderables) {
+      if (zr.zone.isVisible &&
+        EYE_VEC[0] >= zr.aabbMin[0] && EYE_VEC[0] <= zr.aabbMax[0] &&
+        EYE_VEC[2] >= zr.aabbMin[2] && EYE_VEC[2] <= zr.aabbMax[2]) {
+        fpsZoneId = String(zr.zone.id);
+        break;
+      }
+    }
+  }
+
   const m = MAT_VIEW_PROJ;
   for (let i = 0; i < state.labelItems.length; i++) {
     const item = state.labelItems[i];
     const wx = item.wx;
     const wy = item.wy;
     const wz = item.wz;
+
+    if (fpsMode && item.zoneId !== fpsZoneId && Math.hypot(wx - EYE_VEC[0], wz - EYE_VEC[2]) > 3.0) {
+      if (item.visible) { item.el.style.display = "none"; item.visible = false; }
+      continue;
+    }
 
     const cx = m[0] * wx + m[4] * wy + m[8] * wz + m[12];
     const cy = m[1] * wx + m[5] * wy + m[9] * wz + m[13];
@@ -1334,7 +1440,7 @@ function computeCameraMatrices(dt, aspect) {
     return mat4LookAt(EYE_VEC, LOOK_VEC, UP_PLAN_2D, MAT_VIEW);
   }
 
-  mat4Perspective(state.cameraMode === "FPS" ? 1.12 : 0.84, aspect, 0.12, 180.0, MAT_PROJ);
+  mat4Perspective(state.cameraMode === "FPS" ? 1.12 : ORBIT_FOV_Y, aspect, 0.12, 180.0, MAT_PROJ);
 
   if (state.cameraMode === "FPS") {
     const speed = 3.2 * dt;
@@ -1390,7 +1496,7 @@ function flushPendingThumbnailCapture() {
 
 function render(now) {
   requestAnimationFrame(render);
-  if (!gl || state.perf.paused) return;
+  if (!gl || !glReady || contextLost || state.perf.paused) return;
 
   const targetInfo = computeActiveTargetFps(now);
   const frameIntervalMs = 1000 / targetInfo.target;
@@ -1462,6 +1568,7 @@ function render(now) {
 
     let lastBoundTex = null;
     const hasAnyHighlights = state.highlightedSegments.size > 0;
+    const cutawayActive = state.cameraMode === "ORBIT" && state.autoCutaway;
 
     for (let zi = 0; zi < state.zoneRenderables.length; zi++) {
       const zr = state.zoneRenderables[zi];
@@ -1492,6 +1599,13 @@ function render(now) {
         if (layerState === "GHOST") {
           GHOST_QUEUE.push(zr, panel, isHighlighted ? 1 : 0);
           continue;
+        }
+        if (cutawayActive && panel.cutaway) {
+          const cw = panel.cutaway;
+          if ((EYE_VEC[0] - cw[2]) * cw[0] + (EYE_VEC[2] - cw[3]) * cw[1] > 0.05) {
+            GHOST_QUEUE.push(zr, panel, isHighlighted ? 1 : 0);
+            continue;
+          }
         }
 
         gl.uniform1f(uMesh.uHighlight, isHighlighted ? 1.0 : 0.0);
@@ -1681,7 +1795,8 @@ window.EditorEngine = {
 
     if (isNewProject) {
       const cached = await loadSceneSnapshotFromIndexedDB(state.projectId);
-      if (cached && cached.orbit) {
+      // A saved camera only fits the scene it was saved for
+      if (!payload.refitCamera && cached && cached.orbit && cached.zoneCount === state.rawZones.length) {
         state.orbit = cached.orbit;
       } else {
         fitCameraToScene();
@@ -1914,6 +2029,33 @@ window.EditorEngine = {
     disposeUnusedTextures(new Set());
   },
 };
+
+// Android drops the GPU context when the app goes to the background on some devices, when the GPU
+// resets or under memory pressure. Keep the scene data and rebuild every GL object on restore.
+canvas.addEventListener("webglcontextlost", (e) => {
+  e.preventDefault(); // allows the browser to restore the context
+  contextLost = true;
+  try {
+    if (window.AndroidBridge && window.AndroidBridge.onContextLost) window.AndroidBridge.onContextLost();
+  } catch (_) { /* ignore */ }
+}, false);
+
+canvas.addEventListener("webglcontextrestored", () => {
+  contextLost = false;
+  // Old GL handles are dead: drop them without deleting
+  state.textureCache = new Map();
+  state.zoneRenderables = [];
+  gridVao = null;
+  gridVbo = null;
+  if (!initGlPrograms()) return;
+  initGridGeometry();
+  lastResizeScale = -1;
+  rebuildSceneGeometry();
+  markUserActivity();
+  try {
+    if (window.AndroidBridge && window.AndroidBridge.onContextRestored) window.AndroidBridge.onContextRestored();
+  } catch (_) { /* ignore */ }
+}, false);
 
 requestAnimationFrame(render);
 
